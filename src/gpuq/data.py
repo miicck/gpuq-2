@@ -1,0 +1,373 @@
+"""
+Training data: DFT band energies on the (irreducible) k-points of each structure.
+
+`prepare_dataset` streams the epcdata xml auxiliary dataset (via load_aux_dataset_lazy's file),
+joins it with structures from the primary dataset, converts to eV relative to the DFT Fermi level,
+keeps only the bands that touch the fitting window, and writes a compact parquet.
+`BandDataset` + `collate` turn that into GPU-ready batches (with periodic neighbour lists).
+"""
+
+import hashlib
+
+import numpy as np
+import polars as pl
+import torch
+from tqdm import tqdm
+
+HARTREE_EV = 27.211386245988
+
+# ---------------------------------------------------------------------------------------------
+# Preparation
+# ---------------------------------------------------------------------------------------------
+
+XML_COLUMNS = [
+    "id",
+    "xml reciprocal lattice",
+    "xml k points",
+    "xml k point weights",
+    "xml eigenvalues",
+    "xml fermi energy",
+]
+PRIMARY_COLUMNS = ["id", "lattice", "atomic numbers", "atom fractional coordinates"]
+
+
+def split_of(id_: str, val_frac: float = 0.05, test_frac: float = 0.05) -> str:
+    """Deterministic train/val/test assignment from a hash of the calculation id."""
+    u = int(hashlib.md5(id_.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+    if u < test_frac:
+        return "test"
+    if u < test_frac + val_frac:
+        return "val"
+    return "train"
+
+
+def process_row(row: dict, e_lo: float, e_hi: float, margin: float = 1.0) -> dict | None:
+    """Convert one joined xml+structure row to a training record (None if unusable)."""
+    A = np.asarray(row["lattice"], dtype=np.float64)
+    B = np.asarray(row["xml reciprocal lattice"], dtype=np.float64)
+    M = A @ B.T
+    if not np.allclose(M / M[0, 0], np.eye(3), atol=1e-4):
+        return None  # xml cell is not the stored cell
+    kfrac = np.asarray(row["xml k points"], dtype=np.float64) @ np.linalg.inv(B)
+    eig = np.asarray(row["xml eigenvalues"], dtype=np.float64) - row["xml fermi energy"]
+    eig *= HARTREE_EV
+    if eig.ndim != 2 or eig.shape[0] != kfrac.shape[0] or np.any(np.diff(eig, axis=1) < -1e-6):
+        return None
+    # DFT bands are only complete up to the highest computed band
+    e_max = min(e_hi, float(eig[:, -1].min()) - 0.25)
+    if e_max < 0.5:
+        return None
+    # Bands are sorted, so this selects a contiguous range
+    keep = (eig.max(axis=0) >= e_lo - margin) & (eig.min(axis=0) <= e_hi + margin)
+    if not keep.any():
+        return None
+    eig = eig[:, keep]
+    w = np.asarray(row["xml k point weights"], dtype=np.float64)
+    z = np.asarray(row["atomic numbers"], dtype=np.int16)
+    frac = np.asarray(row["atom fractional coordinates"], dtype=np.float64)
+    if frac.shape != (len(z), 3):
+        return None
+    return {
+        "id": row["id"],
+        "split": split_of(row["id"]),
+        "z": z.tolist(),
+        "frac": frac.astype(np.float32).ravel().tolist(),
+        "lattice": A.astype(np.float32).ravel().tolist(),
+        "kfrac": kfrac.astype(np.float32).ravel().tolist(),
+        "kw": (w / w.sum()).astype(np.float32).tolist(),
+        "nb": int(eig.shape[1]),
+        "eig": eig.astype(np.float32).ravel().tolist(),
+        "e_max": float(e_max),
+    }
+
+
+def prepare_dataset(
+    out_path: str,
+    e_lo: float = -8.0,
+    e_hi: float = 4.0,
+    max_atoms: int = 64,
+    limit: int | None = None,
+    batch_rows: int = 2000,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from epcdata.paths import aux_dataset_path, load_aux_dataset_lazy, load_local_dataset_lazy
+
+    # 1) choose one calculation per unique structure (the one with the most k-points)
+    print("Selecting calculations...")
+    light = (
+        load_aux_dataset_lazy("xml")
+        .filter(pl.col("xml eigenvalues").is_not_null() & pl.col("xml fermi energy").is_not_null())
+        .select("id", nk=pl.col("xml k points").list.len())
+        .join(
+            load_local_dataset_lazy().select(
+                "id", "unique structure index", nat=pl.col("atomic numbers").list.len()
+            ),
+            on="id",
+        )
+        .filter(pl.col("nat").is_between(1, max_atoms))
+        .with_columns(pl.col("unique structure index").cast(pl.String).fill_null(pl.col("id")))
+        .sort("nk", "id", descending=[True, False])
+        .unique("unique structure index", keep="first", maintain_order=True)
+        .collect()
+    )
+    if limit is not None:
+        light = light.sample(min(limit, len(light)), seed=0)
+    keep_ids = set(light["id"].to_list())
+    print(f"  {len(keep_ids)} structures (<= {max_atoms} atoms, one calculation each)")
+
+    structures = (
+        load_local_dataset_lazy()
+        .select(PRIMARY_COLUMNS)
+        .filter(pl.col("id").is_in(list(keep_ids)))
+        .collect()
+    )
+    structures = {r["id"]: r for r in structures.iter_rows(named=True)}
+
+    # 2) stream the (large) xml parquet and write the processed records
+    xml_file = pq.ParquetFile(aux_dataset_path("xml"))
+    writer, n_written, n_bad = None, 0, 0
+    pbar = tqdm(total=xml_file.metadata.num_rows, desc="Processing xml", unit="row")
+    try:
+        for batch in xml_file.iter_batches(batch_size=batch_rows, columns=XML_COLUMNS):
+            pbar.update(batch.num_rows)
+            records = []
+            for row in batch.to_pylist():
+                if row["id"] not in keep_ids:
+                    continue
+                rec = process_row({**row, **structures[row["id"]]}, e_lo, e_hi)
+                if rec is None:
+                    n_bad += 1
+                else:
+                    records.append(rec)
+            if not records:
+                continue
+            table = pa.Table.from_pylist(records)
+            if writer is None:
+                writer = pq.ParquetWriter(out_path, table.schema, compression="zstd")
+            writer.write_table(table.cast(writer.schema))
+            n_written += len(records)
+    finally:
+        pbar.close()
+        if writer is not None:
+            writer.close()
+    print(f"Wrote {n_written} structures to {out_path} ({n_bad} rejected)")
+
+
+# ---------------------------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------------------------
+
+
+class _Ragged:
+    """A flat numpy array + offsets, for a polars list column."""
+
+    def __init__(self, col: pl.Series, dtype, width: int = 1):
+        lens = col.list.len().to_numpy().astype(np.int64)
+        self.flat = col.explode().to_numpy().astype(dtype)
+        self.offsets = np.concatenate([[0], np.cumsum(lens)])
+        self.width = width
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        x = self.flat[self.offsets[i] : self.offsets[i + 1]]
+        return x.reshape(-1, self.width) if self.width > 1 else x
+
+
+class BandDataset(torch.utils.data.Dataset):
+    def __init__(self, path: str, split: str | None = None, limit: int | None = None):
+        df = pl.read_parquet(path)
+        if split is not None:
+            df = df.filter(pl.col("split") == split)
+        if limit is not None:
+            df = df.head(limit)
+        self.ids = df["id"].to_list()
+        self.nb = df["nb"].to_numpy()
+        self.e_max = df["e_max"].to_numpy().astype(np.float32)
+        self.z = _Ragged(df["z"], np.int64)
+        self.frac = _Ragged(df["frac"], np.float64, 3)
+        self.lattice = _Ragged(df["lattice"], np.float64, 3)
+        self.kfrac = _Ragged(df["kfrac"], np.float32, 3)
+        self.kw = _Ragged(df["kw"], np.float32)
+        self.eig = _Ragged(df["eig"], np.float32)
+        self.n_atoms = np.diff(self.z.offsets)
+        self.n_k = np.diff(self.kw.offsets)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, i: int) -> dict:
+        return {
+            "id": self.ids[i],
+            "z": self.z[i],
+            "frac": self.frac[i],
+            "lattice": self.lattice[i],
+            "kfrac": self.kfrac[i],
+            "kw": self.kw[i],
+            "eig": self.eig[i].reshape(self.n_k[i], self.nb[i]),
+            "e_max": self.e_max[i],
+        }
+
+
+def neighbor_list(frac: np.ndarray, lattice: np.ndarray, cutoff: float):
+    """
+    All periodic pairs (i, j, n) with 0 < |r_j + n.A - r_i| < cutoff.
+
+    Returns i, j (int), n (int, (E, 3)) and the cartesian bond vectors (E, 3).
+    """
+    frac = frac % 1.0
+    pos = frac @ lattice
+    heights = 1.0 / np.linalg.norm(np.linalg.inv(lattice), axis=0)
+    nmax = np.ceil(cutoff / heights).astype(int) + 1
+    grids = np.meshgrid(*[np.arange(-m, m + 1) for m in nmax], indexing="ij")
+    shifts = np.stack([g.ravel() for g in grids], axis=1)
+    d = pos[None, :, None, :] + (shifts @ lattice)[None, None] - pos[:, None, None, :]
+    dist = np.linalg.norm(d, axis=-1)
+    i, j, s = np.nonzero((dist < cutoff) & (dist > 1e-4))
+    return i, j, shifts[s], d[i, j, s]
+
+
+def canonical_mask(i: np.ndarray, j: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """Picks one of each (i,j,n) / (j,i,-n) pair, so every bond's hopping is assembled once."""
+    first_nz = np.where(n[:, 0] != 0, n[:, 0], np.where(n[:, 1] != 0, n[:, 1], n[:, 2]))
+    return (i < j) | ((i == j) & (first_nz > 0))
+
+
+def collate(samples: list[dict], cutoff: float) -> dict:
+    """Pad k-points/bands across the batch; concatenate atoms and edges."""
+    S = len(samples)
+    nat = np.array([len(s["z"]) for s in samples])
+    nk = np.array([len(s["kw"]) for s in samples])
+    nb = np.array([s["eig"].shape[1] for s in samples])
+    K, Bm = nk.max(), nb.max()
+    atom_off = np.concatenate([[0], np.cumsum(nat)[:-1]])
+
+    kfrac = np.zeros((S, K, 3), np.float32)
+    kw = np.zeros((S, K), np.float32)
+    eig = np.full((S, K, Bm), 1e3, np.float32)  # padding sits far outside any window
+    edges = {"i": [], "j": [], "n": [], "vec": [], "s": []}
+    for s, smp in enumerate(samples):
+        kfrac[s, : nk[s]] = smp["kfrac"]
+        kw[s, : nk[s]] = smp["kw"]
+        eig[s, : nk[s], : nb[s]] = smp["eig"]
+        i, j, n, vec = neighbor_list(smp["frac"], smp["lattice"], cutoff)
+        edges["i"].append(i + atom_off[s])
+        edges["j"].append(j + atom_off[s])
+        edges["n"].append(n)
+        edges["vec"].append(vec)
+        edges["s"].append(np.full(len(i), s))
+    e = {k: np.concatenate(v) for k, v in edges.items()}
+    return {
+        "ids": [s["id"] for s in samples],
+        "z": torch.from_numpy(np.concatenate([s["z"] for s in samples])),
+        "atom_struct": torch.from_numpy(np.repeat(np.arange(S), nat)),
+        "atom_local": torch.from_numpy(np.concatenate([np.arange(n) for n in nat])),
+        "n_atoms": torch.from_numpy(nat),
+        "edge_i": torch.from_numpy(e["i"]),
+        "edge_j": torch.from_numpy(e["j"]),
+        "edge_n": torch.from_numpy(e["n"].astype(np.float32)),
+        "edge_vec": torch.from_numpy(e["vec"].astype(np.float32)),
+        "edge_struct": torch.from_numpy(e["s"]),
+        "edge_canonical": torch.from_numpy(canonical_mask(e["i"], e["j"], e["n"])),
+        "kfrac": torch.from_numpy(kfrac),
+        "kw": torch.from_numpy(kw),
+        "eig": torch.from_numpy(eig),
+        "e_max": torch.tensor([s["e_max"] for s in samples], dtype=torch.float32),
+    }
+
+
+def to_device(batch: dict, device) -> dict:
+    return {
+        k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+        for k, v in batch.items()
+    }
+
+
+class Collate:
+    """Picklable collate_fn for DataLoader workers."""
+
+    def __init__(self, cutoff: float):
+        self.cutoff = cutoff
+
+    def __call__(self, samples):
+        return collate(samples, self.cutoff)
+
+
+class SizeBucketBatchSampler(torch.utils.data.Sampler):
+    """
+    Batches of similarly-sized structures, each capped in padded cost.
+
+    A batch is padded to its largest k-mesh (K) and largest cell (A atoms), so the dominant
+    tensors scale as S * K * (A^2 [dense H] + edges_per_atom * A [per-bond Bloch phases]).
+    Structures are shuffled, then sorted by size within pools of `pool` batches so that
+    neighbours in a batch are alike, then packed greedily under `max_cost`.
+    """
+
+    def __init__(
+        self,
+        n_atoms: np.ndarray,
+        n_k: np.ndarray,
+        max_cost: float,
+        max_batch: int = 64,
+        shuffle: bool = True,
+        edges_per_atom: float = 64.0,
+        pool: int = 50,
+        seed: int = 0,
+    ):
+        self.n_atoms, self.n_k = np.asarray(n_atoms), np.asarray(n_k)
+        self.max_cost, self.max_batch, self.shuffle = max_cost, max_batch, shuffle
+        self.edges_per_atom, self.pool, self.seed = edges_per_atom, pool, seed
+        self.epoch = 0
+        self._len = len(self._batches(np.random.default_rng(seed)))
+
+    def cost(self, n_structs: int, k_max: int, a_max: int) -> float:
+        return n_structs * k_max * (a_max * a_max + self.edges_per_atom * a_max)
+
+    def _batches(self, rng: np.random.Generator) -> list[list[int]]:
+        order = rng.permutation(len(self.n_atoms)) if self.shuffle else np.arange(len(self.n_atoms))
+        chunk = self.pool * self.max_batch
+        batches = []
+        for c in range(0, len(order), chunk):
+            idx = order[c : c + chunk]
+            idx = idx[np.lexsort((self.n_k[idx], self.n_atoms[idx]))]
+            cur, k_max, a_max = [], 0, 0
+            for i in idx:
+                k, a = max(k_max, self.n_k[i]), max(a_max, self.n_atoms[i])
+                if cur and (
+                    len(cur) >= self.max_batch or self.cost(len(cur) + 1, k, a) > self.max_cost
+                ):
+                    batches.append(cur)
+                    cur, k, a = [], self.n_k[i], self.n_atoms[i]
+                cur.append(int(i))
+                k_max, a_max = k, a
+            if cur:
+                batches.append(cur)
+        if self.shuffle:
+            batches = [batches[i] for i in rng.permutation(len(batches))]
+        return batches
+
+    def __iter__(self):
+        rng = np.random.default_rng((self.seed, self.epoch))
+        self.epoch += 1
+        yield from self._batches(rng)
+
+    def __len__(self) -> int:
+        return self._len
+
+
+def make_loader(
+    ds: BandDataset,
+    cutoff: float,
+    shuffle: bool,
+    max_cost: float = 1e6,
+    max_batch: int = 64,
+    workers: int = 8,
+) -> torch.utils.data.DataLoader:
+    sampler = SizeBucketBatchSampler(ds.n_atoms, ds.n_k, max_cost, max_batch, shuffle)
+    return torch.utils.data.DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=workers,
+        collate_fn=Collate(cutoff),
+        pin_memory=True,
+        persistent_workers=workers > 0,
+    )
