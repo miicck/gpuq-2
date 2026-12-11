@@ -13,6 +13,19 @@ from gpuq.loss import WindowedBandLoss
 from gpuq.model import ModelConfig, TightBindingModel
 
 
+def _parse_bool(x: str) -> bool:
+    if x.lower() in ("1", "true", "yes", "on"):
+        return True
+    if x.lower() in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true/false, got {x!r}")
+
+
+def _cli_type(default):
+    """argparse type for a config field (bool('False') would be True)."""
+    return _parse_bool if isinstance(default, bool) else type(default)
+
+
 def setup_device(mem_fraction: float) -> torch.device:
     """
     CUDA if available, capped at `mem_fraction` of the GPU so an underestimated batch fails
@@ -92,9 +105,15 @@ def main():
     p.add_argument("--e-lo", type=float, default=-8.0)
     p.add_argument("--e-hi", type=float, default=4.0)
     p.add_argument("--fermi-weight", type=float, default=4.0)
+    p.add_argument(
+        "--overlap-penalty",
+        type=float,
+        default=10.0,
+        help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
+    )
     p.add_argument("--resume", default=None, help="checkpoint to initialise from")
     for f, v in ModelConfig().to_dict().items():
-        p.add_argument(f"--{f.replace('_', '-')}", type=type(v), default=v)
+        p.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
     a = p.parse_args()
 
     torch.manual_seed(0)
@@ -167,12 +186,20 @@ def main():
     step, best, t0 = 0, float("inf"), time.time()
     run_loss = run_w1 = 0.0
     run_n = n_skipped = 0
+    run_shifted = 0.0
     model.train()
     while step < total:
         for batch in train_dl:
             batch = to_device(batch, device)
             try:
-                out = loss_fn(model(batch), batch)
+                eps, aux = model(batch, return_aux=True)
+                out = loss_fn(eps, batch)
+                if "overlap_min_eig" in aux:
+                    # keep every S comfortably positive definite (2 x the hard floor)
+                    lam = aux["overlap_min_eig"]
+                    gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
+                    out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
+                    run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
             except torch.linalg.LinAlgError:
                 n_skipped += 1
                 continue
@@ -195,6 +222,7 @@ def main():
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s "
                     f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
+                    + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
                 )
@@ -220,7 +248,7 @@ def main():
                     ]
                 )
                 log_file.flush()
-                run_loss = run_w1 = 0.0
+                run_loss = run_w1 = run_shifted = 0.0
                 run_n = 0
                 save("last.pt", {"val": v})
                 if v["loss"] < best:

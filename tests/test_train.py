@@ -30,7 +30,7 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
     pl.DataFrame(recs).write_parquet(path)
 
 
-@pytest.mark.parametrize("extra", [[], ["--exclude-f-block"]])
+@pytest.mark.parametrize("extra", [[], ["--exclude-f-block"], ["--overlap", "True"]])
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     from gpuq import evaluate, train
 
@@ -90,3 +90,11 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     metrics = json.loads((out / "eval" / "metrics.json").read_text())
     assert metrics["n_structures"] == 4 and np.isfinite(metrics["w1_mean_eV_per_state"])
     assert len(list((out / "eval").glob("bands_*.png"))) == 2
+
+
+def test_boolean_options_parse_false():
+    from gpuq.train import _parse_bool
+
+    assert _parse_bool("False") is False and _parse_bool("true") is True
+    with pytest.raises(Exception):
+        _parse_bool("maybe")
