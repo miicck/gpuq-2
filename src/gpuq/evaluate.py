@@ -7,7 +7,7 @@ import os
 import numpy as np
 import torch
 
-from gpuq.data import BandDataset, collate, make_loader, to_device
+from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
 from gpuq.loss import WindowedBandLoss
 from gpuq.train import load_checkpoint
 
@@ -92,7 +92,8 @@ def main():
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
     os.makedirs(out, exist_ok=True)
 
-    ds = BandDataset(a.data, a.split)
+    # evaluate on the same population the model was trained on
+    ds = BandDataset(a.data, a.split, exclude_z=F_BLOCK if args.get("exclude_f_block") else None)
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f = per_structure_metrics(model, ds, loss_fn, device, a.max_cost, a.workers)
     metrics = {

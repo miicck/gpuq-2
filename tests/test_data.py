@@ -74,3 +74,31 @@ def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
             if len(b) > 1:
                 assert s.cost(len(b), n_k[b].max(), n_atoms[b].max()) <= 2e5
     assert abs(len(batches) - len(s)) <= 0.05 * len(s)
+
+
+def test_band_dataset_can_exclude_elements(tmp_path):
+    import polars as pl
+
+    from gpuq.data import F_BLOCK, BandDataset
+
+    def rec(id_, z):
+        return {
+            "id": id_,
+            "split": "train",
+            "z": z,
+            "frac": [0.0, 0.0, 0.0] * len(z),
+            "lattice": [3.0, 0, 0, 0, 3.0, 0, 0, 0, 3.0],
+            "kfrac": [0.0, 0.0, 0.0],
+            "kw": [1.0],
+            "nb": 1,
+            "eig": [0.0],
+            "e_max": 4.0,
+        }
+
+    path = tmp_path / "d.parquet"
+    pl.DataFrame(
+        [rec("a", [1, 8]), rec("b", [71, 8]), rec("c", [92]), rec("d", [26])]
+    ).write_parquet(path)
+    assert sorted(BandDataset(str(path)).ids) == ["a", "b", "c", "d"]
+    assert sorted(BandDataset(str(path), exclude_z=F_BLOCK).ids) == ["a", "d"]
+    assert 57 in F_BLOCK and 71 in F_BLOCK and 89 in F_BLOCK and 56 not in F_BLOCK

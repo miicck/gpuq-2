@@ -173,11 +173,24 @@ class _Ragged:
         return x.reshape(-1, self.width) if self.width > 1 else x
 
 
+# Lanthanides (La-Lu) and actinides (Ac-Lr): their f states are outside an s/p/d basis
+F_BLOCK = frozenset([*range(57, 72), *range(89, 104)])
+
+
 class BandDataset(torch.utils.data.Dataset):
-    def __init__(self, path: str, split: str | None = None, limit: int | None = None):
+    def __init__(
+        self,
+        path: str,
+        split: str | None = None,
+        limit: int | None = None,
+        exclude_z: frozenset[int] | None = None,
+    ):
+        """exclude_z drops every structure containing any of these atomic numbers."""
         df = pl.read_parquet(path)
         if split is not None:
             df = df.filter(pl.col("split") == split)
+        if exclude_z:
+            df = df.filter(~pl.col("z").list.eval(pl.element().is_in(list(exclude_z))).list.any())
         if limit is not None:
             df = df.sample(min(limit, len(df)), seed=0)  # random, not file (date) order
         self.ids = df["id"].to_list()

@@ -8,7 +8,7 @@ import time
 
 import torch
 
-from gpuq.data import BandDataset, make_loader, to_device
+from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
 from gpuq.loss import WindowedBandLoss
 from gpuq.model import ModelConfig, TightBindingModel
 
@@ -44,6 +44,11 @@ def main():
     p.add_argument("--data", default="data/bands.parquet")
     p.add_argument("--out", default="runs/default")
     p.add_argument("--limit", type=int, default=None, help="use only this many train structures")
+    p.add_argument(
+        "--exclude-f-block",
+        action="store_true",
+        help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
+    )
     p.add_argument("--epochs", type=float, default=10.0)
     p.add_argument(
         "--max-cost",
@@ -79,8 +84,9 @@ def main():
         model = TightBindingModel(cfg).to(device)
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
 
-    train_ds = BandDataset(a.data, "train", limit=a.limit)
-    val_ds = BandDataset(a.data, "val")
+    exclude = F_BLOCK if a.exclude_f_block else None
+    train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude)
+    val_ds = BandDataset(a.data, "val", exclude_z=exclude)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
         cutoff=cfg.cutoff, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
