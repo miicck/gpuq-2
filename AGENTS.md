@@ -1,3 +1,3 @@
-- Write, test, and commit code in minimally-sized stages
+- Write, test, commit and push code in minimally-sized stages
     - For testing, use pytest
 - Don't add any AI attribution lines, or co-authored-by, to anything you do
