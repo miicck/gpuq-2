@@ -98,3 +98,18 @@ def test_boolean_options_parse_false():
     assert _parse_bool("False") is False and _parse_bool("true") is True
     with pytest.raises(Exception):
         _parse_bool("maybe")
+
+
+def test_checkpoints_from_before_new_config_fields_still_load(tmp_path):
+    import torch
+
+    from gpuq.model import ModelConfig, TightBindingModel
+    from gpuq.train import load_checkpoint
+
+    old_cfg = ModelConfig(hidden=16, n_layers=1, global_shift=False, overlap=False).to_dict()
+    model = TightBindingModel(ModelConfig(**old_cfg))
+    for field in ("global_shift", "overlap"):  # as written before these fields existed
+        del old_cfg[field]
+    torch.save({"model": model.state_dict(), "model_config": old_cfg}, tmp_path / "old.pt")
+    loaded, _ = load_checkpoint(str(tmp_path / "old.pt"))
+    assert loaded.shift_head is None and loaded.overlap_head is None

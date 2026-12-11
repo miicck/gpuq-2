@@ -39,9 +39,15 @@ def setup_device(mem_fraction: float) -> torch.device:
     return torch.device("cuda")
 
 
+# Config fields added after checkpoints already existed, with the values that reproduce how
+# those older models were built (their current defaults may differ).
+LEGACY_CONFIG = {"global_shift": False, "overlap": False}
+
+
 def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
-    model = TightBindingModel(ModelConfig(**ck["model_config"])).to(device)
+    cfg = ModelConfig(**{**LEGACY_CONFIG, **ck["model_config"]})
+    model = TightBindingModel(cfg).to(device)
     model.load_state_dict(ck["model"])
     return model, ck
 
