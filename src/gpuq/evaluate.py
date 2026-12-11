@@ -1,0 +1,130 @@
+"""gpuq-eval: test-set metrics and band-structure plots for a trained checkpoint."""
+
+import argparse
+import json
+import os
+
+import numpy as np
+import torch
+
+from gpuq.data import BandDataset, collate, make_loader, to_device
+from gpuq.loss import WindowedBandLoss
+from gpuq.train import load_checkpoint
+
+
+@torch.no_grad()
+def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
+    model.eval()
+    ids, w1, w1f = [], [], []
+    loader = make_loader(ds, model.cfg.cutoff, shuffle=False, max_cost=max_cost, workers=workers)
+    for batch in loader:
+        batch = to_device(batch, device)
+        out = loss_fn(model(batch), batch)
+        ids += batch["ids"]
+        w1 += out["w1"].tolist()
+        w1f += out["w1_fermi"].tolist()
+    return np.array(ids), np.array(w1), np.array(w1f)
+
+
+@torch.no_grad()
+def plot_structure(model, sample, device, path, e_lo, e_hi):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from ase.cell import Cell
+
+    batch = to_device(collate([sample], model.cfg.cutoff), device)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [2, 1]})
+
+    # Left: TB along a high-symmetry path (DFT is only available on the irreducible k-mesh)
+    ax = axes[0]
+    try:
+        bp = Cell(sample["lattice"]).bandpath(npoints=200)
+        k = torch.tensor(bp.kpts, dtype=torch.float32, device=device)[None]
+        eps = model(batch, kfrac=k)[0].cpu().numpy()
+        x, X, labels = bp.get_linear_kpoint_axis()
+        ax.plot(x, eps, color="C0", lw=1)
+        ax.set_xticks(X, [lb.replace("G", r"$\Gamma$") for lb in labels])
+        for xx in X:
+            ax.axvline(xx, color="0.8", lw=0.5)
+        ax.set_xlim(x[0], x[-1])
+    except Exception as e:  # unusual cells can defeat ase's path finder
+        ax.text(0.5, 0.5, f"no band path: {e}", transform=ax.transAxes, ha="center")
+    ax.axhline(0, color="k", ls="--", lw=0.5)
+    ax.set_ylim(e_lo, e_hi)
+    ax.set_ylabel(r"$E - E_F$ (eV)")
+    ax.set_title(f"{sample['id']}  (TB along path)")
+
+    # Right: TB vs DFT at the DFT k-points
+    ax = axes[1]
+    eps = model(batch)[0].cpu().numpy()
+    nk = len(sample["kw"])
+    for ik in range(nk):
+        ax.plot([ik - 0.3, ik + 0.3], np.tile(eps[ik], (2, 1)), color="C0", lw=1)
+        ax.plot(np.full(sample["eig"].shape[1], ik), sample["eig"][ik], "k.", ms=3)
+    ax.plot([], [], color="C0", label="TB")
+    ax.plot([], [], "k.", label="DFT")
+    ax.axhline(0, color="k", ls="--", lw=0.5)
+    ax.axhline(sample["e_max"], color="r", lw=0.5, label="DFT bands complete below")
+    ax.set_ylim(e_lo, e_hi)
+    ax.set_xlabel("irreducible k-point")
+    ax.legend(loc="lower right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkpoint")
+    p.add_argument("--data", default="data/bands.parquet")
+    p.add_argument("--split", default="test")
+    p.add_argument("--out", default=None, help="defaults to <checkpoint dir>/eval")
+    p.add_argument("--n-plots", type=int, default=12)
+    p.add_argument("--max-cost", type=float, default=1e6, help="padded-size budget per batch")
+    p.add_argument("--workers", type=int, default=8)
+    a = p.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, ck = load_checkpoint(a.checkpoint, device)
+    args = ck["args"]
+    out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
+    os.makedirs(out, exist_ok=True)
+
+    ds = BandDataset(a.data, a.split)
+    loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
+    ids, w1, w1f = per_structure_metrics(model, ds, loss_fn, device, a.max_cost, a.workers)
+    metrics = {
+        "split": a.split,
+        "n_structures": len(ids),
+        "w1_mean_eV_per_state": float(w1.mean()),
+        "w1_median_eV_per_state": float(np.median(w1)),
+        "w1_p90_eV_per_state": float(np.quantile(w1, 0.9)),
+        "w1_fermi_mean": float(w1f.mean()),
+        "w1_fermi_median": float(np.median(w1f)),
+    }
+    print(json.dumps(metrics, indent=2))
+    with open(os.path.join(out, "metrics.json"), "w") as f:
+        json.dump(metrics, f, indent=2)
+    np.savez(os.path.join(out, "per_structure.npz"), ids=ids, w1=w1, w1_fermi=w1f)
+
+    # Plot structures spread across the error distribution (best -> worst)
+    order = np.argsort(w1)
+    picks = order[np.linspace(0, len(order) - 1, a.n_plots).astype(int)]
+    index = {id_: i for i, id_ in enumerate(ds.ids)}
+    for rank, i in enumerate(picks):
+        smp = ds[index[ids[i]]]
+        plot_structure(
+            model,
+            smp,
+            device,
+            os.path.join(out, f"bands_{rank:02d}_w1_{w1[i]:.3f}.png"),
+            args["e_lo"],
+            args["e_hi"],
+        )
+    print(f"Wrote metrics and {len(picks)} plots to {out}")
+
+
+if __name__ == "__main__":
+    main()

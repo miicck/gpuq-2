@@ -179,7 +179,7 @@ class BandDataset(torch.utils.data.Dataset):
         if split is not None:
             df = df.filter(pl.col("split") == split)
         if limit is not None:
-            df = df.head(limit)
+            df = df.sample(min(limit, len(df)), seed=0)  # random, not file (date) order
         self.ids = df["id"].to_list()
         self.nb = df["nb"].to_numpy()
         self.e_max = df["e_max"].to_numpy().astype(np.float32)

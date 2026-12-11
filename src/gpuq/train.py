@@ -1,0 +1,199 @@
+"""gpuq-train: fit the ML tight-binding model to DFT band structures."""
+
+import argparse
+import csv
+import math
+import os
+import time
+
+import torch
+
+from gpuq.data import BandDataset, make_loader, to_device
+from gpuq.loss import WindowedBandLoss
+from gpuq.model import ModelConfig, TightBindingModel
+
+
+def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
+    ck = torch.load(path, map_location=device, weights_only=False)
+    model = TightBindingModel(ModelConfig(**ck["model_config"])).to(device)
+    model.load_state_dict(ck["model"])
+    return model, ck
+
+
+@torch.no_grad()
+def evaluate(model, loader, loss_fn, device, max_batches: int | None = None) -> dict:
+    model.eval()
+    tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0}
+    n = 0
+    for b, batch in enumerate(loader):
+        if max_batches is not None and b >= max_batches:
+            break
+        batch = to_device(batch, device)
+        out = loss_fn(model(batch), batch)
+        S = len(batch["ids"])
+        tot["loss"] += out["loss"].item() * S
+        tot["w1"] += float(out["w1"].sum())
+        tot["w1_fermi"] += float(out["w1_fermi"].sum())
+        n += S
+    model.train()
+    return {k: v / max(n, 1) for k, v in tot.items()}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data", default="data/bands.parquet")
+    p.add_argument("--out", default="runs/default")
+    p.add_argument("--limit", type=int, default=None, help="use only this many train structures")
+    p.add_argument("--epochs", type=float, default=10.0)
+    p.add_argument(
+        "--max-cost",
+        type=float,
+        default=1e6,
+        help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
+    )
+    p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-5)
+    p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
+    p.add_argument("--clip", type=float, default=1.0)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
+    p.add_argument("--val-batches", type=int, default=100, help="batches per (periodic) validation")
+    p.add_argument("--e-lo", type=float, default=-8.0)
+    p.add_argument("--e-hi", type=float, default=4.0)
+    p.add_argument("--fermi-weight", type=float, default=4.0)
+    p.add_argument("--resume", default=None, help="checkpoint to initialise from")
+    for f, v in ModelConfig().to_dict().items():
+        p.add_argument(f"--{f.replace('_', '-')}", type=type(v), default=v)
+    a = p.parse_args()
+
+    torch.manual_seed(0)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    os.makedirs(a.out, exist_ok=True)
+
+    cfg = ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
+    if a.resume:
+        model, _ = load_checkpoint(a.resume, device)
+        cfg = model.cfg
+    else:
+        model = TightBindingModel(cfg).to(device)
+    print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
+
+    train_ds = BandDataset(a.data, "train", limit=a.limit)
+    val_ds = BandDataset(a.data, "val")
+    print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
+    loader_args = dict(
+        cutoff=cfg.cutoff, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
+    )
+    train_dl = make_loader(train_ds, shuffle=True, **loader_args)
+    val_dl = make_loader(val_ds, shuffle=False, **loader_args)
+    print(f"Batches/epoch: {len(train_dl)} (~{len(train_ds) / len(train_dl):.1f} structures each)")
+
+    loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+    total = int(a.epochs * len(train_dl))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lambda s: (
+            min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(s, total) / total))
+        ),
+    )
+
+    log_path = os.path.join(a.out, "log.csv")
+    log_file = open(log_path, "w", newline="")
+    log = csv.writer(log_file, lineterminator="\n")
+    log.writerow(
+        [
+            "step",
+            "epoch",
+            "time",
+            "lr",
+            "train_loss",
+            "train_w1",
+            "val_loss",
+            "val_w1",
+            "val_w1_fermi",
+        ]
+    )
+
+    def save(name, extra=None):
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "model_config": cfg.to_dict(),
+                "args": vars(a),
+                "step": step,
+                **(extra or {}),
+            },
+            os.path.join(a.out, name),
+        )
+
+    step, best, t0 = 0, float("inf"), time.time()
+    run_loss = run_w1 = 0.0
+    run_n = n_skipped = 0
+    model.train()
+    while step < total:
+        for batch in train_dl:
+            batch = to_device(batch, device)
+            try:
+                out = loss_fn(model(batch), batch)
+            except torch.linalg.LinAlgError:
+                n_skipped += 1
+                continue
+            if not torch.isfinite(out["loss"]):
+                n_skipped += 1
+                continue
+            opt.zero_grad(set_to_none=True)
+            out["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
+            opt.step()
+            sched.step()
+            step += 1
+            run_loss += out["loss"].item()
+            run_w1 += float(out["w1"].mean())
+            run_n += 1
+
+            if step % 100 == 0:
+                print(
+                    f"step {step}/{total} ep {step / len(train_dl):.2f} "
+                    f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
+                    f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s "
+                    f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
+                    + (f" (skipped {n_skipped})" if n_skipped else ""),
+                    flush=True,
+                )
+            if step % a.eval_every == 0 or step == total:
+                final = step == total
+                v = evaluate(model, val_dl, loss_fn, device, None if final else a.val_batches)
+                print(
+                    f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
+                    f"w1(E_F+-1eV) {v['w1_fermi']:.4f}",
+                    flush=True,
+                )
+                log.writerow(
+                    [
+                        step,
+                        f"{step / len(train_dl):.3f}",
+                        f"{time.time() - t0:.0f}",
+                        f"{sched.get_last_lr()[0]:.3e}",
+                        f"{run_loss / run_n:.5f}",
+                        f"{run_w1 / run_n:.5f}",
+                        f"{v['loss']:.5f}",
+                        f"{v['w1']:.5f}",
+                        f"{v['w1_fermi']:.5f}",
+                    ]
+                )
+                log_file.flush()
+                run_loss = run_w1 = 0.0
+                run_n = 0
+                save("last.pt", {"val": v})
+                if v["loss"] < best:
+                    best = v["loss"]
+                    save("best.pt", {"val": v})
+            if step >= total:
+                break
+    print(f"Done: best val loss {best:.4f}; checkpoints in {a.out}")
+
+
+if __name__ == "__main__":
+    main()
