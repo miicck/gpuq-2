@@ -174,6 +174,7 @@ def main():
             "val_loss",
             "val_w1",
             "val_w1_fermi",
+            "train_sps",
         ]
     )
 
@@ -193,6 +194,10 @@ def main():
     run_loss = run_w1 = 0.0
     run_n = n_skipped = 0
     run_shifted = 0.0
+    # throughput in training structures per second, excluding time spent validating:
+    # win_* since the last progress line, csv_* since the last log.csv row
+    win_structs, win_t0 = 0, time.time()
+    csv_structs, csv_time = 0, 0.0
     model.train()
     while step < total:
         for batch in train_dl:
@@ -221,12 +226,18 @@ def main():
             run_loss += out["loss"].item()
             run_w1 += float(out["w1"].mean())
             run_n += 1
+            win_structs += len(batch["n_atoms"])
 
+            if step % 100 == 0 or step % a.eval_every == 0 or step == total:
+                dt = time.time() - win_t0
+                sps = win_structs / max(dt, 1e-9)
+                csv_structs, csv_time = csv_structs + win_structs, csv_time + dt
+                win_structs, win_t0 = 0, time.time()
             if step % 100 == 0:
                 print(
                     f"step {step}/{total} ep {step / len(train_dl):.2f} "
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
-                    f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s "
+                    f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
                     f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
                     + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
@@ -251,11 +262,14 @@ def main():
                         f"{v['loss']:.5f}",
                         f"{v['w1']:.5f}",
                         f"{v['w1_fermi']:.5f}",
+                        f"{csv_structs / max(csv_time, 1e-9):.1f}",
                     ]
                 )
                 log_file.flush()
                 run_loss = run_w1 = run_shifted = 0.0
-                run_n = 0
+                run_n = csv_structs = 0
+                csv_time = 0.0
+                win_t0 = time.time()  # don't count the validation pass
                 save("last.pt", {"val": v})
                 if v["loss"] < best:
                     best = v["loss"]

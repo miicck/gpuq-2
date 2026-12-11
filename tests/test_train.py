@@ -1,3 +1,4 @@
+import csv
 import json
 import sys
 
@@ -70,6 +71,8 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     train.main()
     log = (out / "log.csv").read_text().splitlines()
     assert log[0].startswith("step,") and len(log) >= 2
+    rows = list(csv.DictReader(log))
+    assert all(float(r["train_sps"]) > 0 for r in rows)
     assert (out / "best.pt").exists() and (out / "last.pt").exists()
 
     monkeypatch.setattr(
