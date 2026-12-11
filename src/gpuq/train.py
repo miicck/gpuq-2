@@ -13,6 +13,19 @@ from gpuq.loss import WindowedBandLoss
 from gpuq.model import ModelConfig, TightBindingModel
 
 
+def setup_device(mem_fraction: float) -> torch.device:
+    """
+    CUDA if available, capped at `mem_fraction` of the GPU so an underestimated batch fails
+    loudly instead of taking memory from other jobs sharing the card. Expandable segments reduce
+    fragmentation from the ever-changing batch shapes. Call before anything touches CUDA.
+    """
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    torch.cuda.set_per_process_memory_fraction(mem_fraction)
+    return torch.device("cuda")
+
+
 def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
     model = TightBindingModel(ModelConfig(**ck["model_config"])).to(device)
@@ -45,6 +58,15 @@ def main():
     p.add_argument("--out", default="runs/default")
     p.add_argument("--limit", type=int, default=None, help="use only this many train structures")
     p.add_argument(
+        "--max-k",
+        type=int,
+        default=128,
+        help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
+    )
+    p.add_argument(
+        "--gpu-mem-fraction", type=float, default=0.35, help="hard cap on this process's GPU use"
+    )
+    p.add_argument(
         "--exclude-f-block",
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
@@ -73,7 +95,7 @@ def main():
     a = p.parse_args()
 
     torch.manual_seed(0)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = setup_device(a.gpu_mem_fraction)
     os.makedirs(a.out, exist_ok=True)
 
     cfg = ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
@@ -85,8 +107,8 @@ def main():
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
 
     exclude = F_BLOCK if a.exclude_f_block else None
-    train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude)
-    val_ds = BandDataset(a.data, "val", exclude_z=exclude)
+    train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude, max_k=a.max_k)
+    val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
         cutoff=cfg.cutoff, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers

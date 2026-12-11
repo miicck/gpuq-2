@@ -9,7 +9,7 @@ import torch
 
 from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
 from gpuq.loss import WindowedBandLoss
-from gpuq.train import load_checkpoint
+from gpuq.train import load_checkpoint, setup_device
 
 
 @torch.no_grad()
@@ -82,18 +82,25 @@ def main():
     p.add_argument("--split", default="test")
     p.add_argument("--out", default=None, help="defaults to <checkpoint dir>/eval")
     p.add_argument("--n-plots", type=int, default=12)
+    p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
     p.add_argument("--max-cost", type=float, default=1e6, help="padded-size budget per batch")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = setup_device(a.gpu_mem_fraction)
     model, ck = load_checkpoint(a.checkpoint, device)
     args = ck["args"]
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
     os.makedirs(out, exist_ok=True)
 
     # evaluate on the same population the model was trained on
-    ds = BandDataset(a.data, a.split, exclude_z=F_BLOCK if args.get("exclude_f_block") else None)
+    ds = BandDataset(
+        a.data,
+        a.split,
+        exclude_z=F_BLOCK if args.get("exclude_f_block") else None,
+        max_k=args.get("max_k"),  # fixed subset of large k-meshes, as for validation
+        resample_k=False,
+    )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f = per_structure_metrics(model, ds, loss_fn, device, a.max_cost, a.workers)
     metrics = {
