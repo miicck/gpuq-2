@@ -174,3 +174,78 @@ def orbital_rotations(R: torch.Tensor, basis: Basis) -> torch.Tensor:
         else:
             D[:, off : off + 5, off : off + 5] = Dd
     return D
+
+
+# Valence shells used by the "auto" per-element basis. Anything not listed gets spd: transition
+# metals, alkali/alkaline-earth metals from K down (their low-lying d states matter), and the
+# lanthanides/actinides (whose f states this basis cannot describe).
+AUTO_SHELLS = {
+    **{sym: "s" for sym in ["H", "He"]},
+    **{sym: "sp" for sym in ["Li", "Be", "Na", "Mg"]},
+    **{sym: "sp" for sym in ["B", "C", "N", "O", "F", "Ne"]},
+    **{sym: "sp" for sym in ["Al", "Si", "P", "S", "Cl", "Ar"]},
+    **{sym: "sp" for sym in ["Ga", "Ge", "As", "Se", "Br", "Kr"]},
+    **{sym: "sp" for sym in ["In", "Sn", "Sb", "Te", "I", "Xe"]},
+    **{sym: "sp" for sym in ["Tl", "Pb", "Bi", "Po", "At", "Rn"]},
+}
+AUTO_DEFAULT = "spd"
+
+
+def _sorted_shells(shells: str) -> str:
+    Basis(shells)  # validate
+    return "".join(sorted(shells, key=lambda c: SHELL_L[c]))
+
+
+@dataclass(frozen=True)
+class ElementBasis:
+    """
+    Which shells each element carries.
+
+    spec: "auto" (AUTO_SHELLS), a uniform shell string for every element (e.g. "spd"), or either
+    followed by per-element overrides, e.g. "auto,Li:spd,Cs:sp" or "sp,Fe:spd".
+
+    All elements' shells are laid out inside one padded per-atom block (`padded`, the union of
+    shells with the maximum multiplicity of each l); an element uses the first n_l shells of each
+    l in that block. `orbital_mask(z)` says which padded orbitals an element really has.
+    """
+
+    spec: str = "auto"
+
+    def _table(self) -> tuple[str, dict[int, str]]:
+        from ase.data import atomic_numbers
+
+        head, *overrides = [t.strip() for t in self.spec.split(",") if t.strip()]
+        if head == "auto":
+            default = AUTO_DEFAULT
+            table = {atomic_numbers[s]: _sorted_shells(v) for s, v in AUTO_SHELLS.items()}
+        else:
+            default, table = _sorted_shells(head), {}
+        for o in overrides:
+            sym, _, shells = o.partition(":")
+            if sym not in atomic_numbers or not shells:
+                raise ValueError(f"Bad basis override {o!r} in {self.spec!r} (want e.g. 'Fe:spd')")
+            table[atomic_numbers[sym]] = _sorted_shells(shells)
+        return default, table
+
+    def shells_for(self, z: int) -> str:
+        default, table = self._table()
+        return table.get(z, default)
+
+    @property
+    def padded(self) -> Basis:
+        default, table = self._table()
+        counts = {c: max(s.count(c) for s in [default, *table.values()]) for c in "spd"}
+        return Basis("".join(c * counts[c] for c in "spd"))
+
+    def orbital_mask(self, max_z: int) -> torch.Tensor:
+        """(max_z + 1, n_orb of padded) bool: which padded orbitals each element has."""
+        padded = self.padded
+        mask = torch.zeros(max_z + 1, padded.n_orb, dtype=torch.bool)
+        for z in range(max_z + 1):
+            want = {c: self.shells_for(z).count(c) for c in "spd"}
+            seen = {c: 0 for c in "spd"}
+            for c, off in zip(padded.shells, padded.shell_offsets):
+                if seen[c] < want[c]:
+                    mask[z, off : off + 2 * SHELL_L[c] + 1] = True
+                seen[c] += 1
+        return mask

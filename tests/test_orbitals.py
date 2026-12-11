@@ -11,7 +11,9 @@ def test_orbital_rotations_are_a_representation(shells):
     R1 = torch.tensor(random_rotation(1))[None]
     R2 = torch.tensor(random_rotation(2))[None]
     D1, D2, D12 = (orbital_rotations(R, basis) for R in (R1, R2, R1 @ R2))
-    assert torch.allclose(D1 @ D1.transpose(1, 2), torch.eye(basis.n_orb, dtype=torch.float64)[None], atol=1e-12)
+    assert torch.allclose(
+        D1 @ D1.transpose(1, 2), torch.eye(basis.n_orb, dtype=torch.float64)[None], atol=1e-12
+    )
     assert torch.allclose(D1 @ D2, D12, atol=1e-12)
 
 
@@ -20,3 +22,27 @@ def test_bond_rotations_handle_all_directions():
     R = bond_rotations(d)
     assert torch.allclose(R[:, :, 2], d)
     assert torch.allclose(torch.linalg.det(R), torch.ones(len(d)))
+
+
+def test_element_basis_auto_and_overrides():
+    from gpuq.orbitals import ElementBasis
+
+    auto = ElementBasis("auto")
+    assert (auto.shells_for(1), auto.shells_for(6), auto.shells_for(26)) == ("s", "sp", "spd")
+    assert auto.padded.shells == "spd"
+    m = auto.orbital_mask(100)
+    assert m[1].tolist() == [True] + [False] * 8  # H: s only
+    assert m[6].tolist() == [True] * 4 + [False] * 5  # C: s, p
+    assert m[26].all()  # Fe: s, p, d
+
+    custom = ElementBasis("sp,H:s,Fe:ssd")
+    assert custom.padded.shells == "sspd"  # max multiplicity of each l
+    assert custom.shells_for(8) == "sp"
+    mc = custom.orbital_mask(100)
+    # padded shells s,s,p,d -> orbitals [s0, s1, px, py, pz, 5 x d]
+    assert mc[8].tolist() == [True, False, True, True, True] + [False] * 5
+    assert mc[26].tolist() == [True, True, False, False, False] + [True] * 5
+    assert ElementBasis("spd").orbital_mask(10).all()
+
+    with pytest.raises(ValueError):
+        ElementBasis("auto,Xx:sp").padded
