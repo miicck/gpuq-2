@@ -43,7 +43,7 @@ class ModelConfig:
     global_shift: bool = True
     # Non-orthogonal TB: also predict overlap integrals and solve H c = e S c. An orthogonal
     # model splits bonding/antibonding states symmetrically, pushing antibonding bands too low.
-    overlap: bool = False
+    overlap: bool = True
     overlap_floor: float = 0.1  # smallest allowed eigenvalue of S (see generalized_eigvalsh)
 
     def to_dict(self) -> dict:
