@@ -141,3 +141,40 @@ def test_band_dataset_subsamples_large_k_meshes(tmp_path):
     assert np.array_equal(fixed[0]["kfrac"], fixed[0]["kfrac"])
     # one atom in a 2 A cube: density 1/8 per A^3, x (4/3 pi 1^3) neighbours, / 2 per bond
     assert np.isclose(ds.edge_estimate(1.0)[0], (1 / 8) * 4 / 3 * np.pi / 2)
+
+
+def test_adaptive_neighbors_include_degenerate_shells():
+    from gpuq.data import NeighborConfig, adaptive_neighbor_list
+
+    # simple cubic: 6 neighbours at a, 12 at sqrt(2) a, 8 at sqrt(3) a
+    a = 2.0
+    cfg = NeighborConfig(n_neighbors=7, margin=1.001, max_cutoff=10.0)
+    i, j, n, vec, r_ij = adaptive_neighbor_list(np.zeros((1, 3)), a * np.eye(3), cfg)
+    # the 7th neighbour is in the 12-fold shell: the whole shell comes too
+    assert len(i) == 18
+    assert np.allclose(r_ij, 1.001 * np.sqrt(2) * a)
+
+
+def test_adaptive_neighbors_are_symmetric_and_at_least_k():
+    from gpuq.data import NeighborConfig, adaptive_neighbor_list
+
+    rng = np.random.default_rng(5)
+    lattice = np.diag([4.0, 5.0, 9.0])
+    frac = rng.uniform(size=(6, 3))
+    cfg = NeighborConfig(n_neighbors=10, margin=1.2, max_cutoff=10.0)
+    i, j, n, vec, r_ij = adaptive_neighbor_list(frac, lattice, cfg)
+    assert (np.bincount(i, minlength=6) >= 10).all()
+    fwd = {(a, b, tuple(m)): r for a, b, m, r in zip(i, j, n, r_ij)}
+    for (a, b, m), r in fwd.items():
+        assert fwd[(b, a, tuple(-np.array(m)))] == r  # reverse bond exists, same range
+    assert (np.linalg.norm(vec, axis=1) < r_ij).all()
+
+
+def test_adaptive_neighbors_respect_the_global_cutoff():
+    from gpuq.data import NeighborConfig, adaptive_neighbor_list
+
+    # far more neighbours requested than exist within 3 A: capped by max_cutoff
+    cfg = NeighborConfig(n_neighbors=1000, margin=1.2, max_cutoff=3.0)
+    i, j, n, vec, r_ij = adaptive_neighbor_list(np.zeros((1, 3)), 2.0 * np.eye(3), cfg)
+    assert len(i) > 0
+    assert (np.linalg.norm(vec, axis=1) < 3.0).all() and np.allclose(r_ij, 3.0)

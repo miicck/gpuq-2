@@ -8,6 +8,7 @@ keeps only the bands that touch the fitting window, and writes a compact parquet
 """
 
 import hashlib
+from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
@@ -260,6 +261,46 @@ def neighbor_list(frac: np.ndarray, lattice: np.ndarray, cutoff: float):
     dist = np.linalg.norm(d, axis=-1)
     i, j, s = np.nonzero((dist < cutoff) & (dist > 1e-4))
     return i, j, shifts[s], d[i, j, s]
+
+
+@dataclass(frozen=True)
+class NeighborConfig:
+    """
+    Adaptive bonding range. Atom i gets a radius r_i = min(margin * d_k(i), max_cutoff), where
+    d_k(i) is the distance to its k-th nearest neighbour (periodic images included), and bond
+    (i, j) exists if |d_ij| < r_ij = max(r_i, r_j).
+
+    - every atom has at least k neighbours (unless max_cutoff runs out first), and all members
+      of a degenerate shell at d_k are included, so crystal symmetry is preserved;
+    - the bond set is symmetric (i -> j exists iff j -> i does), as a Hermitian H needs;
+    - with margin > 1 a smooth envelope can vanish at r_ij, so H stays continuous as atoms move
+      and neighbour distances reorder (needed for dH/du in electron-phonon coupling).
+    """
+
+    n_neighbors: int = 24
+    margin: float = 1.2
+    max_cutoff: float = 10.0
+
+
+def adaptive_neighbor_list(frac: np.ndarray, lattice: np.ndarray, cfg: NeighborConfig):
+    """
+    Like neighbor_list, with the adaptive range of NeighborConfig.
+
+    Returns i, j, n, vec and r_ij, the per-bond range at which the envelope vanishes.
+    """
+    i, j, n, vec = neighbor_list(frac, lattice, cfg.max_cutoff)
+    d = np.linalg.norm(vec, axis=1)
+    nat = len(frac)
+    order = np.lexsort((d, i))  # by atom, then distance
+    counts = np.bincount(i, minlength=nat)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    d_k = np.full(nat, cfg.max_cutoff)
+    has_k = counts >= cfg.n_neighbors
+    d_k[has_k] = d[order][starts[has_k] + cfg.n_neighbors - 1]
+    r = np.minimum(cfg.margin * d_k, cfg.max_cutoff)
+    r_ij = np.maximum(r[i], r[j])
+    keep = d < r_ij
+    return i[keep], j[keep], n[keep], vec[keep], r_ij[keep]
 
 
 def canonical_mask(i: np.ndarray, j: np.ndarray, n: np.ndarray) -> np.ndarray:
