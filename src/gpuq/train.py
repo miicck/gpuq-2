@@ -34,13 +34,11 @@ def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
 
 
 @torch.no_grad()
-def evaluate(model, loader, loss_fn, device, max_batches: int | None = None) -> dict:
+def evaluate(model, loader, loss_fn, device) -> dict:
     model.eval()
     tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0}
     n = 0
-    for b, batch in enumerate(loader):
-        if max_batches is not None and b >= max_batches:
-            break
+    for batch in loader:
         batch = to_device(batch, device)
         out = loss_fn(model(batch), batch)
         S = len(batch["ids"])
@@ -85,7 +83,12 @@ def main():
     p.add_argument("--clip", type=float, default=1.0)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
-    p.add_argument("--val-batches", type=int, default=100, help="batches per (periodic) validation")
+    p.add_argument(
+        "--val-structures",
+        type=int,
+        default=2000,
+        help="fixed random subset of val used for periodic validation (full val at the end)",
+    )
     p.add_argument("--e-lo", type=float, default=-8.0)
     p.add_argument("--e-hi", type=float, default=4.0)
     p.add_argument("--fermi-weight", type=float, default=4.0)
@@ -115,6 +118,11 @@ def main():
     )
     train_dl = make_loader(train_ds, shuffle=True, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)
+    # A random (not size-sorted) subset, so periodic validation represents the whole population
+    val_sub = BandDataset(
+        a.data, "val", limit=a.val_structures, exclude_z=exclude, max_k=a.max_k, resample_k=False
+    )
+    val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
     print(f"Batches/epoch: {len(train_dl)} (~{len(train_ds) / len(train_dl):.1f} structures each)")
 
     loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
@@ -192,7 +200,7 @@ def main():
                 )
             if step % a.eval_every == 0 or step == total:
                 final = step == total
-                v = evaluate(model, val_dl, loss_fn, device, None if final else a.val_batches)
+                v = evaluate(model, val_dl if final else val_sub_dl, loss_fn, device)
                 print(
                     f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
                     f"w1(E_F+-1eV) {v['w1_fermi']:.4f}",

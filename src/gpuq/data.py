@@ -458,6 +458,6 @@ def make_loader(
         batch_sampler=sampler,
         num_workers=workers,
         collate_fn=Collate(neighbors),
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
         persistent_workers=workers > 0,
     )

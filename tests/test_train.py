@@ -1,0 +1,92 @@
+import json
+import sys
+
+import numpy as np
+import polars as pl
+import pytest
+
+
+def write_tiny_dataset(path, n_per_split=4, seed=0):
+    rng = np.random.default_rng(seed)
+    recs = []
+    for split in ("train", "val", "test"):
+        for s in range(n_per_split):
+            nat, nk, nb = int(rng.integers(1, 4)), int(rng.integers(1, 5)), 6
+            eig = np.sort(rng.uniform(-7, 3, size=(nk, nb)), axis=1)
+            recs.append(
+                {
+                    "id": f"{split}{s}",
+                    "split": split,
+                    "z": rng.choice([1, 6, 26], size=nat).tolist(),
+                    "frac": rng.uniform(size=3 * nat).tolist(),
+                    "lattice": (3.0 * np.eye(3)).ravel().tolist(),
+                    "kfrac": rng.uniform(-0.5, 0.5, size=3 * nk).tolist(),
+                    "kw": np.full(nk, 1.0 / nk).tolist(),
+                    "nb": nb,
+                    "eig": eig.ravel().tolist(),
+                    "e_max": 4.0,
+                }
+            )
+    pl.DataFrame(recs).write_parquet(path)
+
+
+@pytest.mark.parametrize("extra", [[], ["--exclude-f-block"]])
+def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
+    from gpuq import evaluate, train
+
+    data = tmp_path / "bands.parquet"
+    write_tiny_dataset(data)
+    out = tmp_path / "run"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gpuq-train",
+            "--data",
+            str(data),
+            "--out",
+            str(out),
+            "--epochs",
+            "2",
+            "--workers",
+            "0",
+            "--eval-every",
+            "2",
+            "--val-structures",
+            "2",
+            "--warmup",
+            "1",
+            "--hidden",
+            "16",
+            "--n-layers",
+            "1",
+            "--n-neighbors",
+            "6",
+            "--max-batch",
+            "2",
+            *extra,
+        ],
+    )
+    train.main()
+    log = (out / "log.csv").read_text().splitlines()
+    assert log[0].startswith("step,") and len(log) >= 2
+    assert (out / "best.pt").exists() and (out / "last.pt").exists()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gpuq-eval",
+            str(out / "best.pt"),
+            "--data",
+            str(data),
+            "--workers",
+            "0",
+            "--n-plots",
+            "2",
+        ],
+    )
+    evaluate.main()
+    metrics = json.loads((out / "eval" / "metrics.json").read_text())
+    assert metrics["n_structures"] == 4 and np.isfinite(metrics["w1_mean_eV_per_state"])
+    assert len(list((out / "eval").glob("bands_*.png"))) == 2
