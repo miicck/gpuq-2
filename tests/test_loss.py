@@ -1,0 +1,81 @@
+import torch
+
+from gpuq.loss import WindowedBandLoss
+
+
+def make_batch(S=2, K=3, B=10, seed=0, lo=-7.0, hi=3.0):
+    """Sorted, well-separated bands spread across the window, >= 0.5 eV from its edges."""
+    g = torch.Generator().manual_seed(seed)
+    gaps = 0.3 + torch.rand(S, K, B, generator=g) * 0.5
+    cum = gaps.cumsum(-1)
+    eig = lo + 0.5 + (hi - lo - 1.0) * cum / cum[..., -1:]
+    batch = {"eig": eig, "kw": torch.full((S, K), 1.0 / K), "e_max": torch.full((S,), 4.0)}
+    return eig, batch
+
+
+def test_exact_bands_cost_nothing_and_spare_bands_outside_are_free():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss()
+    assert loss(eig, batch)["w1"].max() < 1e-6
+    spare = torch.cat([eig, torch.full((*eig.shape[:2], 3), 50.0)], dim=-1)
+    assert loss(spare, batch)["w1"].max() < 1e-6
+
+
+def test_w1_measures_a_rigid_shift_in_ev_per_state():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss(de=0.001)
+    w1 = loss(eig + 0.1, batch)["w1"]
+    assert torch.allclose(w1, torch.full_like(w1, 0.1), atol=2e-3)
+
+
+def test_missing_band_is_penalised():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss()
+    missing = eig.clone()
+    missing[..., 3] = 50.0
+    assert loss(torch.sort(missing, -1).values, batch)["w1"].min() > 0.1
+
+
+def test_gradient_matches_finite_differences():
+    eig, batch = make_batch(S=1, K=2, B=6, seed=1)
+    loss = WindowedBandLoss(de=0.0005, fermi_weight=3.0)
+    g = torch.Generator().manual_seed(2)
+    tb = eig + 0.12 * torch.randn(eig.shape, generator=g)
+    tb = torch.sort(tb, -1).values.requires_grad_(True)
+    loss(tb, batch)["loss"].backward()
+    h = 0.01
+    for k in range(2):
+        for i in range(6):
+            up, dn = tb.detach().clone(), tb.detach().clone()
+            up[0, k, i] += h
+            dn[0, k, i] -= h
+            fd = (loss(up, batch)["loss"] - loss(dn, batch)["loss"]) / (2 * h)
+            assert torch.isclose(tb.grad[0, k, i], fd, rtol=0.1, atol=0.01), (k, i)
+
+
+def test_gradient_descent_recovers_dft_bands():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss()
+    g = torch.Generator().manual_seed(3)
+    x = (torch.rand(*eig.shape[:2], 14, generator=g) * 10 - 7).requires_grad_(True)
+    opt = torch.optim.Adam([x], lr=0.05)
+    for step in range(600):
+        for pg in opt.param_groups:
+            pg["lr"] = 0.05 * (1 - step / 600) + 1e-3
+        opt.zero_grad()
+        loss(torch.sort(x, -1).values, batch)["loss"].backward()
+        opt.step()
+    assert loss(torch.sort(x, -1).values, batch)["w1"].max() < 0.05
+
+
+def test_degenerate_tb_bands_are_split_towards_their_dft_partners():
+    # DFT bands at -2 and 0; both TB bands degenerate at -1 -> lower pulled down, upper up
+    batch = {
+        "eig": torch.tensor([[[-2.0, 0.0]]]),
+        "kw": torch.ones(1, 1),
+        "e_max": torch.tensor([4.0]),
+    }
+    tb = torch.tensor([[[-1.0, -1.0]]], requires_grad=True)
+    WindowedBandLoss(fermi_weight=0.0)(tb, batch)["loss"].backward()
+    assert tb.grad[0, 0, 0] > 0  # descent moves it down
+    assert tb.grad[0, 0, 1] < 0  # descent moves it up
