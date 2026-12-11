@@ -41,6 +41,10 @@ class ModelConfig:
     # Per-structure rigid energy shift from mean-pooled atom features. Targets are relative to
     # E_F, a global property that purely local on-site energies struggle to place.
     global_shift: bool = True
+    # Non-orthogonal TB: also predict overlap integrals and solve H c = e S c. An orthogonal
+    # model splits bonding/antibonding states symmetrically, pushing antibonding bands too low.
+    overlap: bool = False
+    overlap_floor: float = 0.1  # smallest allowed eigenvalue of S (see generalized_eigvalsh)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -133,6 +137,12 @@ class TightBindingModel(nn.Module):
         self.onsite_head = mlp(H, H, self.basis.n_shells)
         self.shift_head = mlp(H, H, 1) if cfg.global_shift else None
         self.bond_head = mlp(2 * H + cfg.n_rbf, H, H, self.basis.n_bond_params)
+        self.overlap_head = None
+        if cfg.overlap:
+            self.overlap_head = mlp(2 * H + cfg.n_rbf, H, H, self.basis.n_bond_params)
+            with torch.no_grad():  # start close to the orthogonal model (S = I)
+                self.overlap_head[-1].weight.mul_(0.1)
+                self.overlap_head[-1].bias.zero_()
         pos, idx = self.basis.bond_frame_index()
         self.register_buffer("bond_pos", pos, persistent=False)
         self.register_buffer("bond_idx", idx, persistent=False)
@@ -166,19 +176,24 @@ class TightBindingModel(nn.Module):
 
         c = batch["edge_canonical"]
         i, j = batch["edge_i"][c], batch["edge_j"][c]
-        p_ij = self.bond_head(torch.cat([h[i], h[j], rbf[c]], dim=-1))
-        p_ji = self.bond_head(torch.cat([h[j], h[i], rbf[c]], dim=-1))
+        pair_in = (torch.cat([h[i], h[j], rbf[c]], -1), torch.cat([h[j], h[i], rbf[c]], -1))
+        D = orbital_rotations(bond_rotations(vec[c] / d[c].unsqueeze(-1)), self.basis)
+        out = {"onsite": onsite, "edge_mask": c}
+        out["blocks"] = self._bond_blocks(self.bond_head, pair_in, fc[c], D)
+        if self.overlap_head is not None:
+            out["overlap_blocks"] = self._bond_blocks(self.overlap_head, pair_in, fc[c], D)
+        return out
+
+    def _bond_blocks(self, head, pair_in, fc, D) -> torch.Tensor:
+        """Lab-frame two-centre blocks for each canonical bond, from a bond-integral head."""
+        p_ij, p_ji = head(pair_in[0]), head(pair_in[1])
         # enforce V_ji = parity-transpose(V_ij) exactly (see Basis.bond_param_transpose)
         params = 0.5 * (p_ij + self.bond_sign * p_ji[:, self.bond_perm])
-        params = params * fc[c].unsqueeze(-1)  # smooth decay to the bond's range
-
+        params = params * fc.unsqueeze(-1)  # smooth decay to the bond's range
         no = self.basis.n_orb
         V = params.new_zeros(len(params), no * no)
         V[:, self.bond_pos] = params[:, self.bond_idx]
-        V = V.view(-1, no, no)
-        D = orbital_rotations(bond_rotations(vec[c] / d[c].unsqueeze(-1)), self.basis)
-        blocks = D @ V @ D.transpose(1, 2)
-        return {"onsite": onsite, "blocks": blocks, "edge_mask": c}
+        return D @ V.view(-1, no, no) @ D.transpose(1, 2)
 
     # -----------------------------------------------------------------------------------------
     def padded_bloch(
@@ -261,7 +276,26 @@ class TightBindingModel(nn.Module):
         """
         return self.compact(batch, self.padded_hamiltonian(batch, tb, kfrac), PAD_ENERGY)
 
-    def forward(self, batch: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
-        """Predicted band energies (S, K, N), sorted, in eV relative to the DFT Fermi level."""
+    def overlap(self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
+        """Overlap matrices S(k) (S, K, Nc, Nc): identity on-site, padding included."""
+        n_s, A = len(batch["n_atoms"]), int(batch["n_atoms"].max())
+        diag = tb["onsite"].new_ones((n_s, A, self.basis.n_orb))
+        Sp = self.padded_bloch(batch, tb["edge_mask"], tb["overlap_blocks"], diag, kfrac)
+        return self.compact(batch, Sp, 1.0)
+
+    def forward(self, batch: dict, kfrac: torch.Tensor | None = None, return_aux: bool = False):
+        """
+        Predicted band energies (S, K, N), sorted, in eV relative to the DFT Fermi level.
+
+        With return_aux, also a dict of auxiliary outputs: for the non-orthogonal model,
+        "overlap_min_eig" (S, K), the smallest eigenvalue of each overlap matrix.
+        """
         tb = self.tb_parameters(batch)
-        return torch.linalg.eigvalsh(self.hamiltonian(batch, tb, kfrac))
+        H = self.hamiltonian(batch, tb, kfrac)
+        aux = {}
+        if self.overlap_head is None:
+            eps = torch.linalg.eigvalsh(H)
+        else:
+            Smat = self.overlap(batch, tb, kfrac)
+            eps, aux["overlap_min_eig"] = generalized_eigvalsh(H, Smat, self.cfg.overlap_floor)
+        return (eps, aux) if return_aux else eps

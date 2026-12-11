@@ -7,18 +7,22 @@ from gpuq.model import ModelConfig, TightBindingModel
 from tests.helpers import bands, random_rotation, sample
 
 
-def make_model(basis):
+def make_model(basis, overlap=False):
     torch.manual_seed(0)
-    m = TightBindingModel(ModelConfig(basis=basis, n_neighbors=12, hidden=32, n_layers=2)).double()
-    # make sure the hoppings are not tiny, so symmetry errors would show
+    cfg = ModelConfig(basis=basis, n_neighbors=12, hidden=32, n_layers=2, overlap=overlap)
+    m = TightBindingModel(cfg).double()
+    # make sure the hoppings (and overlaps) are not tiny, so symmetry errors would show
     for p in m.bond_head.parameters():
         p.data *= 3.0
+    if overlap:
+        with torch.no_grad():
+            m.overlap_head[-1].weight.mul_(20.0)
     return m
 
 
-@pytest.fixture(scope="module", params=["spd", "auto"])
+@pytest.fixture(scope="module", params=[("spd", False), ("auto", False), ("auto", True)])
 def model(request):
-    return make_model(request.param)
+    return make_model(*request.param)
 
 
 def double(batch):
@@ -119,3 +123,53 @@ def test_global_shift_moves_all_bands_rigidly():
     real = e0 < 50  # padding is not shifted
     assert torch.allclose(e1[real], e0[real] + 1.5, atol=1e-8)
     assert torch.equal(e1[~real], e0[~real])
+
+
+def overlap_case():
+    m = make_model("auto", overlap=True)
+    smp = sample(
+        np.random.default_rng(7).uniform(size=(3, 3)),
+        3.2 * np.eye(3),
+        [1, 6, 26],
+        [[0.1, 0.2, 0.3], [0.0, 0.0, 0.0], [0.5, 0.5, 0.0]],
+    )
+    return m, double(collate([smp], m.cfg.neighbors))
+
+
+def test_overlap_model_solves_the_generalized_problem():
+    import scipy.linalg
+
+    m, b = overlap_case()
+    with torch.no_grad():
+        tb = m.tb_parameters(b)
+        H, S = m.hamiltonian(b, tb), m.overlap(b, tb)
+        e, aux = m(b, return_aux=True)
+    assert torch.allclose(S, S.conj().transpose(-1, -2))
+    lam = aux["overlap_min_eig"][0]
+    assert (lam > m.cfg.overlap_floor).all(), "test overlaps should not need the safety shift"
+    assert (S[0] - torch.eye(S.shape[-1])).abs().max() > 0.05, "overlap should be non-trivial"
+    for k in range(S.shape[1]):
+        ref = scipy.linalg.eigh(H[0, k].numpy(), S[0, k].numpy(), eigvals_only=True)
+        assert np.allclose(e[0, k].numpy(), ref, atol=1e-8)
+
+
+def test_zero_overlap_reproduces_the_orthogonal_model():
+    m, b = overlap_case()
+    ortho = TightBindingModel(ModelConfig(**{**m.cfg.to_dict(), "overlap": False})).double()
+    ortho.load_state_dict({k: v for k, v in m.state_dict().items() if "overlap_head" not in k})
+    with torch.no_grad():
+        m.overlap_head[-1].weight.zero_()
+        m.overlap_head[-1].bias.zero_()
+        assert torch.allclose(m(b), ortho(b), atol=1e-10)
+
+
+def test_overlap_padding_stays_decoupled():
+    m = make_model("auto", overlap=True)
+    rng = np.random.default_rng(8)
+    a = sample(rng.uniform(size=(1, 3)), 3 * np.eye(3), [1], [[0.1, 0.2, 0.3]])
+    c = sample(rng.uniform(size=(3, 3)), 3.5 * np.eye(3), [26, 26, 6], [[0.0, 0.1, 0.2]])
+    with torch.no_grad():
+        both = m(double(collate([a, c], m.cfg.neighbors)))
+        alone = bands(m, a)
+    assert torch.allclose(both[0, :, :1], alone, atol=1e-8)
+    assert (both[0, :, 1:] > 50).all()
