@@ -79,3 +79,16 @@ def test_degenerate_tb_bands_are_split_towards_their_dft_partners():
     WindowedBandLoss(fermi_weight=0.0)(tb, batch)["loss"].backward()
     assert tb.grad[0, 0, 0] > 0  # descent moves it down
     assert tb.grad[0, 0, 1] < 0  # descent moves it up
+
+
+def test_w1_per_state_is_bounded_by_the_window_even_with_no_dft_states():
+    # A wide-gap case: no DFT states in the window at all, TB has spurious bands in it
+    loss = WindowedBandLoss(e_lo=-8.0, e_hi=4.0, fermi_weight=0.0)
+    batch = {
+        "eig": torch.tensor([[[-20.0, 10.0]]]),
+        "kw": torch.ones(1, 1),
+        "e_max": torch.tensor([4.0]),
+    }
+    tb = torch.tensor([[[-7.9, -7.8, -7.7, 3.0]]])
+    w1 = loss(tb, batch)["w1"]
+    assert 0 < w1.item() <= 12.0

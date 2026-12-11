@@ -7,8 +7,10 @@ At each k-point, compare the cumulative state counts inside the energy window (e
 
 and integrate w(E) |N_TB(E) - N_DFT(E)| dE over the window. For equal counts (and w = 1) this is
 the 1D Wasserstein (earth mover's) distance between the two sets of band energies: the total
-distance bands must move to match. Dividing by the number of DFT states in the window gives an
-average band error in eV per state. It is invariant to band ordering/crossings, ignores spare TB
+distance bands must move to match. Dividing by max(N_DFT, N_TB) states in the window (per k)
+gives an average band error in eV per state, which can never exceed the window width since
+|N_TB - N_DFT| <= max(N_TB, N_DFT). (Dividing by N_DFT alone let the few structures with almost
+no DFT states in the window, e.g. wide-gap insulators, dominate by factors of ~10^4.) It is invariant to band ordering/crossings, ignores spare TB
 bands outside the window, and penalises missing or extra bands inside it.
 
 Memory: counts come from searchsorted on the (sorted) eigenvalues, so nothing of size
@@ -59,10 +61,13 @@ class WindowedBandLoss(torch.nn.Module):
         err = dn.abs() * mask.unsqueeze(1) * self.de  # (S, K, G)
 
         kw = batch["kw"]  # (S, K), zero on padded k-points
-        top = (mask.sum(-1).long() - 1).clamp(min=0)  # grid index of e_max
-        n_dft = self.counts(batch["eig"])
-        n_states = n_dft.gather(-1, top[:, None, None].expand(-1, K, 1)).squeeze(-1).float()
-        denom = (kw * n_states).sum(-1).clamp(min=1e-3)  # (S,)
+        # states in the window at each k, for TB and DFT; normalise by the larger (a constant
+        # as far as the gradient is concerned)
+        e_max = batch["e_max"][:, None, None]
+        n_dft = ((batch["eig"] > self.e_lo) & (batch["eig"] <= e_max)).sum(-1)
+        n_tb = ((eps > self.e_lo) & (eps <= e_max)).sum(-1)
+        n_states = torch.maximum(torch.maximum(n_dft, n_tb), torch.ones_like(n_dft)).float()
+        denom = (kw * n_states).sum(-1).clamp(min=1e-6)  # (S,)
 
         w_grid = self.weight(self.grid)
         value = ((kw * (err * w_grid).sum(-1)).sum(-1) / denom).mean()
