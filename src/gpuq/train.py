@@ -75,7 +75,7 @@ def main():
     p.add_argument(
         "--max-cost",
         type=float,
-        default=1e6,
+        default=5e5,
         help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
     )
     p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")

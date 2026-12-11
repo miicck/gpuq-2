@@ -83,7 +83,7 @@ def main():
     p.add_argument("--out", default=None, help="defaults to <checkpoint dir>/eval")
     p.add_argument("--n-plots", type=int, default=12)
     p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
-    p.add_argument("--max-cost", type=float, default=1e6, help="padded-size budget per batch")
+    p.add_argument("--max-cost", type=float, default=5e5, help="padded-size budget per batch")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 

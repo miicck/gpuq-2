@@ -446,7 +446,7 @@ def make_loader(
     ds: BandDataset,
     neighbors: NeighborConfig,
     shuffle: bool,
-    max_cost: float = 1e6,
+    max_cost: float = 5e5,
     max_batch: int = 64,
     workers: int = 8,
 ) -> torch.utils.data.DataLoader:
