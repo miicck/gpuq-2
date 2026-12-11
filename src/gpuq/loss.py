@@ -18,6 +18,11 @@ bands x grid is built. The gradient is supplied analytically: raising a TB band 
 changes the integral by +w(eps_i) d if N_TB - N_DFT <= 0 just above eps_i, else -w(eps_i) d,
 where N_TB just above the i-th sorted band is counted by rank, so degenerate bands split
 correctly (the lower one is pulled down, the upper one up, as needed).
+
+Deficit pull: TB bands outside the window get no gradient from the integral, so a band the
+window needs would never come back once it had left. Where TB has d fewer bands in the window
+than DFT at a k-point, the d TB bands nearest the window (from either side) are charged their
+distance to its edge: the W1 cost of moving them in. The term vanishes once they are inside.
 """
 
 import math
@@ -33,11 +38,14 @@ class WindowedBandLoss(torch.nn.Module):
         de: float = 0.02,
         fermi_weight: float = 4.0,
         fermi_width: float = 1.0,
+        pad_above: float = 50.0,
     ):
+        """pad_above: TB energies above this are padding (decoupled states), never pulled in."""
         super().__init__()
         n = int(math.ceil((e_hi - e_lo) / de)) + 1
         self.e_lo, self.de = e_lo, (e_hi - e_lo) / (n - 1)
         self.fermi_weight, self.fermi_width = fermi_weight, fermi_width
+        self.pad_above = pad_above
         self.register_buffer("grid", torch.linspace(e_lo, e_hi, n))
 
     def weight(self, e: torch.Tensor) -> torch.Tensor:
@@ -87,10 +95,22 @@ class WindowedBandLoss(torch.nn.Module):
         inside = (eps > self.e_lo) & (eps <= batch["e_max"][:, None, None])
         coef = slope * inside * self.weight(eps) * (kw / denom.unsqueeze(-1)).unsqueeze(-1) / S
         surrogate = (coef * eps_tb).sum()
-        loss = value + surrogate - surrogate.detach()
+
+        # Deficit pull (see module docstring)
+        deficit = (n_dft - n_tb).clamp(min=0)  # (S, K)
+        below, above = eps <= self.e_lo, (eps > e_max) & (eps < self.pad_above)
+        dist = torch.where(below, self.e_lo - eps_tb, eps_tb - e_max)
+        far = torch.finfo(eps.dtype).max
+        rank = torch.argsort(torch.argsort(torch.where(below | above, dist.detach(), far), -1), -1)
+        pulled = (below | above) & (rank < deficit.unsqueeze(-1))
+        edge_w = torch.where(below, self.weight(eps.new_tensor(self.e_lo)), self.weight(e_max))
+        pull_k = (pulled * edge_w * dist).sum(-1)  # (S, K)
+        pull = ((kw * pull_k).sum(-1) / denom).mean()
+
+        loss = value + surrogate - surrogate.detach() + pull
 
         w1 = (kw * err.sum(-1)).sum(-1) / denom  # eV per state, per structure
         # integral of |N_TB - N_DFT| over E_F +- 1 eV, k-averaged (eV x states; 0 = perfect)
         near = (self.grid.abs() <= 1.0).float()
         w1_fermi = (kw * (err * near).sum(-1)).sum(-1) / kw.sum(-1).clamp(min=1e-6)
-        return {"loss": loss, "w1": w1, "w1_fermi": w1_fermi}
+        return {"loss": loss, "w1": w1, "w1_fermi": w1_fermi, "pull": pull.detach()}

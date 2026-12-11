@@ -92,3 +92,47 @@ def test_w1_per_state_is_bounded_by_the_window_even_with_no_dft_states():
     tb = torch.tensor([[[-7.9, -7.8, -7.7, 3.0]]])
     w1 = loss(tb, batch)["w1"]
     assert 0 < w1.item() <= 12.0
+
+
+def test_missing_bands_are_pulled_back_into_the_window():
+    loss = WindowedBandLoss(e_lo=-8.0, e_hi=4.0, fermi_weight=0.0)
+    batch = {
+        "eig": torch.tensor([[[-5.0, -1.0]]]),
+        "kw": torch.ones(1, 1),
+        "e_max": torch.tensor([4.0]),
+    }
+    # one TB band inside, one far below the window, one above, and padding: one band is missing
+    tb = torch.tensor([[[-12.0, -1.0, 6.0, 100.0]]], requires_grad=True)
+    out = loss(tb, batch)
+    out["loss"].backward()
+    assert out["pull"] > 0
+    assert tb.grad[0, 0, 2] > 0  # the nearest outside band (2 eV above) is pulled down
+    assert tb.grad[0, 0, 0] == 0  # only as many bands as are missing
+    assert tb.grad[0, 0, 3] == 0  # padding is never pulled
+
+
+def test_no_pull_without_a_deficit():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss()
+    extra = torch.cat([eig, torch.full((*eig.shape[:2], 2), -20.0)], -1)
+    extra = torch.sort(extra, -1).values.requires_grad_(True)
+    out = loss(extra, batch)
+    out["loss"].backward()
+    assert out["pull"] == 0
+    assert (extra.grad[extra.detach() < -8] == 0).all()
+
+
+def test_gradient_descent_recovers_bands_starting_outside_the_window():
+    eig, batch = make_batch()
+    loss = WindowedBandLoss()
+    g = torch.Generator().manual_seed(4)
+    # every TB band starts well below the window
+    x = (torch.rand(*eig.shape[:2], 12, generator=g) * 4 - 16).requires_grad_(True)
+    opt = torch.optim.Adam([x], lr=0.1)
+    for step in range(800):
+        for pg in opt.param_groups:
+            pg["lr"] = 0.1 * (1 - step / 800) + 1e-3
+        opt.zero_grad()
+        loss(torch.sort(x, -1).values, batch)["loss"].backward()
+        opt.step()
+    assert loss(torch.sort(x, -1).values, batch)["w1"].max() < 0.1
