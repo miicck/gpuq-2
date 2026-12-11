@@ -156,35 +156,47 @@ class TightBindingModel(nn.Module):
         return {"onsite": onsite, "blocks": blocks, "edge_mask": c}
 
     # -----------------------------------------------------------------------------------------
-    def padded_hamiltonian(
-        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None
+    def padded_bloch(
+        self,
+        batch: dict,
+        edge_mask: torch.Tensor,
+        blocks: torch.Tensor,
+        diag: torch.Tensor,
+        kfrac: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Bloch Hamiltonians (S, K, A * n_orb, A * n_orb) in the padded per-atom layout, with padded
-        atoms on the diagonal at PAD_ENERGY. kfrac (S, K, 3) defaults to the batch's k-points.
+        Bloch sum M(k) = diag + sum_bonds [B e^{2 pi i k.n} + h.c.] in the padded per-atom layout,
+        (S, K, A * n_orb, A * n_orb). `blocks` are the canonical bonds' lab-frame blocks and
+        `diag` (S, A, n_orb) the diagonal, padded atoms included. kfrac (S, K, 3) defaults to the
+        batch's k-points.
         """
         kfrac = batch["kfrac"] if kfrac is None else kfrac
         S, K = kfrac.shape[:2]
         A = int(batch["n_atoms"].max())
         no = self.basis.n_orb
         N = A * no
-        c = tb["edge_mask"]
-        es = batch["edge_struct"][c]
-        li = batch["atom_local"][batch["edge_i"][c]]
-        lj = batch["atom_local"][batch["edge_j"][c]]
+        es = batch["edge_struct"][edge_mask]
+        li = batch["atom_local"][batch["edge_i"][edge_mask]]
+        lj = batch["atom_local"][batch["edge_j"][edge_mask]]
 
-        theta = 2 * math.pi * (kfrac[es] * batch["edge_n"][c].unsqueeze(1)).sum(-1)  # (E, K)
-        phase = torch.polar(torch.ones_like(theta), theta)
-        contrib = phase[:, :, None, None] * tb["blocks"].to(phase.dtype)[:, None]  # (E,K,no,no)
+        theta = 2 * math.pi * (kfrac[es] * batch["edge_n"][edge_mask].unsqueeze(1)).sum(-1)
+        phase = torch.polar(torch.ones_like(theta), theta)  # (E, K)
+        contrib = phase[:, :, None, None] * blocks.to(phase.dtype)[:, None]  # (E, K, no, no)
 
-        Hb = contrib.new_zeros(S * A * A, K, no, no)
-        Hb.index_add_(0, (es * A + li) * A + lj, contrib)
-        Hk = Hb.view(S, A, A, K, no, no).permute(0, 3, 1, 4, 2, 5).reshape(S, K, N, N)
-        Hk = Hk + Hk.conj().transpose(-1, -2)
+        Mb = contrib.new_zeros(S * A * A, K, no, no)
+        Mb.index_add_(0, (es * A + li) * A + lj, contrib)
+        Mk = Mb.view(S, A, A, K, no, no).permute(0, 3, 1, 4, 2, 5).reshape(S, K, N, N)
+        Mk = Mk + Mk.conj().transpose(-1, -2)
+        return Mk + torch.diag_embed(diag.reshape(S, 1, N).expand(S, K, N).to(Mk.dtype))
 
-        diag = tb["onsite"].new_full((S, A, no), PAD_ENERGY)
+    def padded_hamiltonian(
+        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """H(k) in the padded layout, padded atoms on the diagonal at PAD_ENERGY."""
+        S, A = len(batch["n_atoms"]), int(batch["n_atoms"].max())
+        diag = tb["onsite"].new_full((S, A, self.basis.n_orb), PAD_ENERGY)
         diag[batch["atom_struct"], batch["atom_local"]] = tb["onsite"]
-        return Hk + torch.diag_embed(diag.view(S, 1, N).expand(S, K, N).to(Hk.dtype))
+        return self.padded_bloch(batch, tb["edge_mask"], tb["blocks"], diag, kfrac)
 
     def compact_index(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -201,22 +213,28 @@ class TightBindingModel(nn.Module):
         valid = torch.arange(idx.shape[1], device=idx.device) < n.unsqueeze(-1)
         return idx, valid
 
+    def compact(self, batch: dict, M: torch.Tensor, pad_diag: float) -> torch.Tensor:
+        """
+        Reduce padded-layout matrices (S, K, N, N) to each structure's real orbitals,
+        (S, K, Nc, Nc). Structures with fewer orbitals than the batch maximum are padded with
+        decoupled states whose diagonal is `pad_diag`.
+        """
+        idx, valid = self.compact_index(batch)
+        S, K, N = M.shape[:3]
+        Nc = idx.shape[1]
+        M = torch.gather(M, 2, idx[:, None, :, None].expand(S, K, Nc, N))
+        M = torch.gather(M, 3, idx[:, None, None, :].expand(S, K, Nc, Nc))
+        pair = (valid.unsqueeze(-1) & valid.unsqueeze(-2))[:, None]
+        M = torch.where(pair, M, torch.zeros((), dtype=M.dtype, device=M.device))
+        pad = torch.where(valid, 0.0, pad_diag).to(M.dtype)
+        return M + torch.diag_embed(pad[:, None].expand(S, K, Nc))
+
     def hamiltonian(self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
         """
         Bloch Hamiltonians (S, K, Nc, Nc) on each structure's real orbitals only (per-element
-        basis). Structures with fewer orbitals than the batch maximum are padded with decoupled
-        states at PAD_ENERGY.
+        basis), padded with decoupled states at PAD_ENERGY.
         """
-        Hp = self.padded_hamiltonian(batch, tb, kfrac)
-        idx, valid = self.compact_index(batch)
-        S, K, N = Hp.shape[:3]
-        Nc = idx.shape[1]
-        H = torch.gather(Hp, 2, idx[:, None, :, None].expand(S, K, Nc, N))
-        H = torch.gather(H, 3, idx[:, None, None, :].expand(S, K, Nc, Nc))
-        pair = (valid.unsqueeze(-1) & valid.unsqueeze(-2))[:, None]
-        H = torch.where(pair, H, torch.zeros((), dtype=H.dtype, device=H.device))
-        pad = torch.where(valid, 0.0, PAD_ENERGY).to(H.dtype)
-        return H + torch.diag_embed(pad[:, None].expand(S, K, Nc))
+        return self.compact(batch, self.padded_hamiltonian(batch, tb, kfrac), PAD_ENERGY)
 
     def forward(self, batch: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
         """Predicted band energies (S, K, N), sorted, in eV relative to the DFT Fermi level."""
