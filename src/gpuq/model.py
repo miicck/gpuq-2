@@ -38,6 +38,9 @@ class ModelConfig:
     n_layers: int = 4
     max_z: int = 100
     avg_neighbors: float = 46.0  # typical directed bonds per atom (message normalisation)
+    # Per-structure rigid energy shift from mean-pooled atom features. Targets are relative to
+    # E_F, a global property that purely local on-site energies struggle to place.
+    global_shift: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -103,6 +106,7 @@ class TightBindingModel(nn.Module):
             Interaction(H, cfg.n_rbf, cfg.avg_neighbors) for _ in range(cfg.n_layers)
         )
         self.onsite_head = mlp(H, H, self.basis.n_shells)
+        self.shift_head = mlp(H, H, 1) if cfg.global_shift else None
         self.bond_head = mlp(2 * H + cfg.n_rbf, H, H, self.basis.n_bond_params)
         pos, idx = self.basis.bond_frame_index()
         self.register_buffer("bond_pos", pos, persistent=False)
@@ -129,6 +133,11 @@ class TightBindingModel(nn.Module):
             h = layer(h, rbf, fc, src, dst)
 
         onsite = self.onsite_head(h)[:, self.orbital_shell]  # (N_atoms, n_orb)
+        if self.shift_head is not None:
+            S = len(batch["n_atoms"])
+            pooled = h.new_zeros(S, h.shape[1]).index_add_(0, batch["atom_struct"], h)
+            pooled = pooled / batch["n_atoms"].unsqueeze(-1).to(h.dtype)
+            onsite = onsite + self.shift_head(pooled)[batch["atom_struct"]]  # rigid shift
 
         c = batch["edge_canonical"]
         i, j = batch["edge_i"][c], batch["edge_j"][c]

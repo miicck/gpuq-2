@@ -105,3 +105,17 @@ def test_bands_do_not_depend_on_batch_partners():
     assert torch.allclose(both[0, :1, : ea.shape[-1]], ea, atol=1e-8)
     assert torch.allclose(both[1, :, : eb.shape[-1]], eb, atol=1e-8)
     assert (both[0, :1, ea.shape[-1] :] > 50).all()  # padding sits far above any window
+
+
+def test_global_shift_moves_all_bands_rigidly():
+    m = make_model("auto")
+    smp = sample(
+        np.random.default_rng(6).uniform(size=(2, 3)), 3 * np.eye(3), [6, 26], [[0.1, 0.2, 0.3]]
+    )
+    e0 = bands(m, smp)
+    with torch.no_grad():
+        m.shift_head[-1].bias += 1.5
+    e1 = bands(m, smp)
+    real = e0 < 50  # padding is not shifted
+    assert torch.allclose(e1[real], e0[real] + 1.5, atol=1e-8)
+    assert torch.equal(e1[~real], e0[~real])
