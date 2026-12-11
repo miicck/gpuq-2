@@ -16,7 +16,7 @@ from gpuq.train import load_checkpoint, setup_device
 def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
     model.eval()
     ids, w1, w1f = [], [], []
-    loader = make_loader(ds, model.cfg.cutoff, shuffle=False, max_cost=max_cost, workers=workers)
+    loader = make_loader(ds, model.cfg.neighbors, shuffle=False, max_cost=max_cost, workers=workers)
     for batch in loader:
         batch = to_device(batch, device)
         out = loss_fn(model(batch), batch)
@@ -34,7 +34,7 @@ def plot_structure(model, sample, device, path, e_lo, e_hi):
     import matplotlib.pyplot as plt
     from ase.cell import Cell
 
-    batch = to_device(collate([sample], model.cfg.cutoff), device)
+    batch = to_device(collate([sample], model.cfg.neighbors), device)
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [2, 1]})
 
     # Left: TB along a high-symmetry path (DFT is only available on the irreducible k-mesh)

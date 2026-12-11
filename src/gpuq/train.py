@@ -111,7 +111,7 @@ def main():
     val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
-        cutoff=cfg.cutoff, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
+        neighbors=cfg.neighbors, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
     )
     train_dl = make_loader(train_ds, shuffle=True, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)

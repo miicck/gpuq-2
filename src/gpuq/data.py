@@ -218,10 +218,15 @@ class BandDataset(torch.utils.data.Dataset):
         lat = self.lattice.flat.reshape(-1, 3, 3)
         self.volume = np.abs(np.linalg.det(lat))
 
-    def edge_estimate(self, cutoff: float) -> np.ndarray:
-        """Expected number of (canonical) bonds within the cutoff, from each cell's density."""
-        density = self.n_atoms / self.volume
-        return self.n_atoms * density * (4 / 3) * np.pi * cutoff**3 / 2
+    def edge_estimate(self, nb: "NeighborConfig") -> np.ndarray:
+        """
+        Generous estimate of the number of (canonical) bonds per structure. Measured on the data,
+        directed bonds per atom are ~1.1 (median) to ~1.4 (p99) x k * margin^3; sparse cells can
+        hit max_cutoff first, which only lowers the count.
+        """
+        per_atom = 1.4 * nb.n_neighbors * nb.margin**3
+        within_max = (self.n_atoms / self.volume) * (4 / 3) * np.pi * nb.max_cutoff**3
+        return self.n_atoms * np.minimum(per_atom, within_max) / 2
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -309,7 +314,7 @@ def canonical_mask(i: np.ndarray, j: np.ndarray, n: np.ndarray) -> np.ndarray:
     return (i < j) | ((i == j) & (first_nz > 0))
 
 
-def collate(samples: list[dict], cutoff: float) -> dict:
+def collate(samples: list[dict], neighbors: NeighborConfig) -> dict:
     """Pad k-points/bands across the batch; concatenate atoms and edges."""
     S = len(samples)
     nat = np.array([len(s["z"]) for s in samples])
@@ -321,16 +326,17 @@ def collate(samples: list[dict], cutoff: float) -> dict:
     kfrac = np.zeros((S, K, 3), np.float32)
     kw = np.zeros((S, K), np.float32)
     eig = np.full((S, K, Bm), 1e3, np.float32)  # padding sits far outside any window
-    edges = {"i": [], "j": [], "n": [], "vec": [], "s": []}
+    edges = {"i": [], "j": [], "n": [], "vec": [], "rc": [], "s": []}
     for s, smp in enumerate(samples):
         kfrac[s, : nk[s]] = smp["kfrac"]
         kw[s, : nk[s]] = smp["kw"]
         eig[s, : nk[s], : nb[s]] = smp["eig"]
-        i, j, n, vec = neighbor_list(smp["frac"], smp["lattice"], cutoff)
+        i, j, n, vec, rc = adaptive_neighbor_list(smp["frac"], smp["lattice"], neighbors)
         edges["i"].append(i + atom_off[s])
         edges["j"].append(j + atom_off[s])
         edges["n"].append(n)
         edges["vec"].append(vec)
+        edges["rc"].append(rc)
         edges["s"].append(np.full(len(i), s))
     e = {k: np.concatenate(v) for k, v in edges.items()}
     return {
@@ -343,6 +349,7 @@ def collate(samples: list[dict], cutoff: float) -> dict:
         "edge_j": torch.from_numpy(e["j"]),
         "edge_n": torch.from_numpy(e["n"].astype(np.float32)),
         "edge_vec": torch.from_numpy(e["vec"].astype(np.float32)),
+        "edge_rc": torch.from_numpy(e["rc"].astype(np.float32)),
         "edge_struct": torch.from_numpy(e["s"]),
         "edge_canonical": torch.from_numpy(canonical_mask(e["i"], e["j"], e["n"])),
         "kfrac": torch.from_numpy(kfrac),
@@ -362,11 +369,11 @@ def to_device(batch: dict, device) -> dict:
 class Collate:
     """Picklable collate_fn for DataLoader workers."""
 
-    def __init__(self, cutoff: float):
-        self.cutoff = cutoff
+    def __init__(self, neighbors: NeighborConfig):
+        self.neighbors = neighbors
 
     def __call__(self, samples):
-        return collate(samples, self.cutoff)
+        return collate(samples, self.neighbors)
 
 
 class SizeBucketBatchSampler(torch.utils.data.Sampler):
@@ -437,20 +444,20 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
 
 def make_loader(
     ds: BandDataset,
-    cutoff: float,
+    neighbors: NeighborConfig,
     shuffle: bool,
     max_cost: float = 1e6,
     max_batch: int = 64,
     workers: int = 8,
 ) -> torch.utils.data.DataLoader:
     sampler = SizeBucketBatchSampler(
-        ds.n_atoms, ds.n_k_used, ds.edge_estimate(cutoff), max_cost, max_batch, shuffle
+        ds.n_atoms, ds.n_k_used, ds.edge_estimate(neighbors), max_cost, max_batch, shuffle
     )
     return torch.utils.data.DataLoader(
         ds,
         batch_sampler=sampler,
         num_workers=workers,
-        collate_fn=Collate(cutoff),
+        collate_fn=Collate(neighbors),
         pin_memory=True,
         persistent_workers=workers > 0,
     )

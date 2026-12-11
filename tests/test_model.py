@@ -9,7 +9,7 @@ from tests.helpers import bands, random_rotation, sample
 
 def make_model(basis):
     torch.manual_seed(0)
-    m = TightBindingModel(ModelConfig(basis=basis, cutoff=4.0, hidden=32, n_layers=2)).double()
+    m = TightBindingModel(ModelConfig(basis=basis, n_neighbors=12, hidden=32, n_layers=2)).double()
     # make sure the hoppings are not tiny, so symmetry errors would show
     for p in m.bond_head.parameters():
         p.data *= 3.0
@@ -33,9 +33,9 @@ def test_bands_invariant_under_crystal_rotation(model):
     lattice = np.array([[3.1, 0.2, 0.0], [0.3, 2.9, 0.1], [0.0, 0.4, 3.3]])
     frac = rng.uniform(size=(3, 3))
     z, k = [6, 8, 26], rng.uniform(-0.5, 0.5, size=(4, 3))
-    e0 = bands(model, sample(frac, lattice, z, k), 4.0)
+    e0 = bands(model, sample(frac, lattice, z, k))
     Q = random_rotation(3)
-    e1 = bands(model, sample(frac, lattice @ Q.T, z, k), 4.0)
+    e1 = bands(model, sample(frac, lattice @ Q.T, z, k))
     assert torch.allclose(e0, e1, atol=1e-8)
 
 
@@ -44,28 +44,18 @@ def test_symmetry_equivalent_k_points_are_degenerate(model):
     lattice = 3.0 * np.eye(3)
     frac = [[0, 0, 0], [0.5, 0.5, 0.5]]
     k = np.array([[0.1, 0.2, 0.3], [0.3, 0.1, 0.2], [-0.2, 0.1, -0.3], [0.2, -0.3, 0.1]])
-    e = bands(model, sample(frac, lattice, [55, 17], k), 4.0)
+    e = bands(model, sample(frac, lattice, [55, 17], k))
     assert e.std(dim=0).max() < 1e-8
     # and a generic point is not degenerate with them (the test is not vacuous)
-    e2 = bands(model, sample(frac, lattice, [55, 17], [[0.1, 0.2, 0.25]]), 4.0)
+    e2 = bands(model, sample(frac, lattice, [55, 17], [[0.1, 0.2, 0.25]]))
     assert (e2[0] - e[0]).abs().max() > 1e-4
 
 
 def test_hamiltonian_is_hermitian(model):
-    b = collate(
-        [
-            sample(
-                np.random.default_rng(1).uniform(size=(2, 3)),
-                3 * np.eye(3),
-                [1, 3],
-                [[0.1, 0.2, 0.3]],
-            )
-        ],
-        4.0,
+    smp = sample(
+        np.random.default_rng(1).uniform(size=(2, 3)), 3 * np.eye(3), [1, 3], [[0.1, 0.2, 0.3]]
     )
-    b = {
-        k: (v.double() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in b.items()
-    }
+    b = double(collate([smp], model.cfg.neighbors))
     H = model.hamiltonian(b, model.tb_parameters(b))
     assert torch.allclose(H, H.conj().transpose(-1, -2))
 
@@ -80,7 +70,6 @@ def test_hydrogen_gets_one_band_per_atom():
             [1] * 3,
             [[0.1, 0.0, 0.2]],
         ),
-        4.0,
     )
     assert e.shape[-1] == 3
 
@@ -93,7 +82,7 @@ def test_compact_hamiltonian_is_the_real_orbital_submatrix():
         [1, 6, 26],
         [[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]],
     )
-    b = double(collate([smp], 4.0))
+    b = double(collate([smp], m.cfg.neighbors))
     with torch.no_grad():
         tb = m.tb_parameters(b)
         Hp, Hc = m.padded_hamiltonian(b, tb), m.hamiltonian(b, tb)
@@ -111,8 +100,8 @@ def test_bands_do_not_depend_on_batch_partners():
         rng.uniform(size=(3, 3)), 3.5 * np.eye(3), [26, 26, 6], [[0.0, 0.1, 0.2], [0.3, 0.3, 0.3]]
     )
     with torch.no_grad():
-        both = m(double(collate([a, b], 4.0)))
-    ea, eb = bands(m, a, 4.0), bands(m, b, 4.0)
+        both = m(double(collate([a, b], m.cfg.neighbors)))
+    ea, eb = bands(m, a), bands(m, b)
     assert torch.allclose(both[0, :1, : ea.shape[-1]], ea, atol=1e-8)
     assert torch.allclose(both[1, :, : eb.shape[-1]], eb, atol=1e-8)
     assert (both[0, :1, ea.shape[-1] :] > 50).all()  # padding sits far above any window

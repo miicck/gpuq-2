@@ -2,7 +2,8 @@
 Machine-learned tight-binding model.
 
 An invariant message-passing network (inputs: species + interatomic distances) predicts, for every
-atom, one on-site energy per shell, and for every bond within the cutoff, the two-centre bond
+atom, one on-site energy per shell, and for every bond (adaptive range, see NeighborConfig), the
+two-centre bond
 integrals of every shell pair. These are assembled into an orthogonal tight-binding Bloch
 Hamiltonian
 
@@ -19,6 +20,7 @@ from dataclasses import asdict, dataclass
 import torch
 from torch import nn
 
+from gpuq.data import NeighborConfig
 from gpuq.orbitals import ElementBasis, bond_rotations, orbital_rotations
 
 PAD_ENERGY = 100.0  # eV, diagonal of padded orbitals (well outside any fitting window)
@@ -27,18 +29,25 @@ PAD_ENERGY = 100.0  # eV, diagonal of padded orbitals (well outside any fitting 
 @dataclass
 class ModelConfig:
     basis: str = "auto"  # see ElementBasis: "auto", "spd", "auto,Li:spd", ...
-    cutoff: float = 5.0  # Angstrom, for both message passing and hopping range
+    # Bonds (for both message passing and hopping): see NeighborConfig
+    n_neighbors: int = 24
+    neighbor_margin: float = 1.2
+    max_cutoff: float = 10.0  # Angstrom; also the range of the radial basis
     hidden: int = 128
     n_rbf: int = 32
     n_layers: int = 4
     max_z: int = 100
-    avg_neighbors: float = 30.0
+    avg_neighbors: float = 46.0  # typical directed bonds per atom (message normalisation)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
+    @property
+    def neighbors(self) -> NeighborConfig:
+        return NeighborConfig(self.n_neighbors, self.neighbor_margin, self.max_cutoff)
 
-def cosine_cutoff(d: torch.Tensor, rc: float) -> torch.Tensor:
+
+def cosine_cutoff(d: torch.Tensor, rc: torch.Tensor | float) -> torch.Tensor:
     return torch.where(d < rc, 0.5 * (torch.cos(math.pi * d / rc) + 1.0), torch.zeros_like(d))
 
 
@@ -89,7 +98,7 @@ class TightBindingModel(nn.Module):
         self.basis = self.element_basis.padded  # per-atom layout used during assembly
         H = cfg.hidden
         self.embed = nn.Embedding(cfg.max_z + 1, H)
-        self.rbf = RadialBasis(cfg.n_rbf, cfg.cutoff)
+        self.rbf = RadialBasis(cfg.n_rbf, cfg.max_cutoff)
         self.layers = nn.ModuleList(
             Interaction(H, cfg.n_rbf, cfg.avg_neighbors) for _ in range(cfg.n_layers)
         )
@@ -113,7 +122,7 @@ class TightBindingModel(nn.Module):
         vec = batch["edge_vec"]
         d = vec.norm(dim=-1)
         rbf = self.rbf(d)
-        fc = cosine_cutoff(d, self.cfg.cutoff)
+        fc = cosine_cutoff(d, batch["edge_rc"])  # vanishes at each bond's adaptive range
 
         h = self.embed(z)
         for layer in self.layers:
@@ -127,7 +136,7 @@ class TightBindingModel(nn.Module):
         p_ji = self.bond_head(torch.cat([h[j], h[i], rbf[c]], dim=-1))
         # enforce V_ji = parity-transpose(V_ij) exactly (see Basis.bond_param_transpose)
         params = 0.5 * (p_ij + self.bond_sign * p_ji[:, self.bond_perm])
-        params = params * fc[c].unsqueeze(-1)  # smooth decay to the cutoff
+        params = params * fc[c].unsqueeze(-1)  # smooth decay to the bond's range
 
         no = self.basis.n_orb
         V = params.new_zeros(len(params), no * no)

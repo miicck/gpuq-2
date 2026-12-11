@@ -24,10 +24,10 @@ def sample(frac, lattice, z, kfrac):
     }
 
 
-def bands(model, smp, cutoff):
+def bands(model, smp):
     from gpuq.data import collate
 
-    b = collate([smp], cutoff)
+    b = collate([smp], model.cfg.neighbors)
     b = {
         k: (v.double() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in b.items()
     }

@@ -139,8 +139,14 @@ def test_band_dataset_subsamples_large_k_meshes(tmp_path):
 
     fixed = BandDataset(str(path), max_k=8, resample_k=False)
     assert np.array_equal(fixed[0]["kfrac"], fixed[0]["kfrac"])
-    # one atom in a 2 A cube: density 1/8 per A^3, x (4/3 pi 1^3) neighbours, / 2 per bond
-    assert np.isclose(ds.edge_estimate(1.0)[0], (1 / 8) * 4 / 3 * np.pi / 2)
+    # one atom in a 2 A cube (density 1/8 per A^3): bonds are the smaller of the k-based
+    # estimate and what fits within max_cutoff, halved for canonical bonds
+    from gpuq.data import NeighborConfig
+
+    assert np.isclose(ds.edge_estimate(NeighborConfig(10, 1.0, 100.0))[0], 1.4 * 10 / 2)
+    assert np.isclose(
+        ds.edge_estimate(NeighborConfig(10, 1.0, 1.0))[0], (1 / 8) * 4 / 3 * np.pi / 2
+    )
 
 
 def test_adaptive_neighbors_include_degenerate_shells():
