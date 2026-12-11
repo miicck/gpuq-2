@@ -64,7 +64,8 @@ def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
     rng = np.random.default_rng(0)
     n_atoms = rng.integers(1, 40, size=2000)
     n_k = rng.integers(1, 300, size=2000)
-    s = SizeBucketBatchSampler(n_atoms, n_k, max_cost=2e5, max_batch=32)
+    n_bonds = n_atoms * rng.uniform(10, 200, size=2000)  # dense cells have many more bonds
+    s = SizeBucketBatchSampler(n_atoms, n_k, n_bonds, max_cost=2e6, max_batch=32)
     for _ in range(2):  # two epochs, differently shuffled
         batches = list(s)
         flat = np.concatenate(batches)
@@ -72,7 +73,8 @@ def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
         for b in batches:
             assert len(b) <= 32
             if len(b) > 1:
-                assert s.cost(len(b), n_k[b].max(), n_atoms[b].max()) <= 2e5
+                cost = s.cost(len(b), n_k[b].max(), n_atoms[b].max(), n_bonds[b].sum())
+                assert cost <= 2e6
     assert abs(len(batches) - len(s)) <= 0.05 * len(s)
 
 
@@ -102,3 +104,40 @@ def test_band_dataset_can_exclude_elements(tmp_path):
     assert sorted(BandDataset(str(path)).ids) == ["a", "b", "c", "d"]
     assert sorted(BandDataset(str(path), exclude_z=F_BLOCK).ids) == ["a", "d"]
     assert 57 in F_BLOCK and 71 in F_BLOCK and 89 in F_BLOCK and 56 not in F_BLOCK
+
+
+def test_band_dataset_subsamples_large_k_meshes(tmp_path):
+    import polars as pl
+
+    from gpuq.data import BandDataset
+
+    nk = 50
+    rec = {
+        "id": "a",
+        "split": "train",
+        "z": [1],
+        "frac": [0.0, 0.0, 0.0],
+        "lattice": [2.0, 0, 0, 0, 2.0, 0, 0, 0, 2.0],
+        "kfrac": np.repeat(np.arange(nk, dtype=float), 3).tolist(),
+        "kw": np.full(nk, 1.0 / nk).tolist(),
+        "nb": 2,
+        "eig": np.repeat(np.arange(nk, dtype=float), 2).tolist(),
+        "e_max": 4.0,
+    }
+    path = tmp_path / "d.parquet"
+    pl.DataFrame([rec]).write_parquet(path)
+
+    full = BandDataset(str(path))[0]
+    assert len(full["kw"]) == nk
+
+    ds = BandDataset(str(path), max_k=8)
+    s = ds[0]
+    assert len(s["kw"]) == 8 and np.isclose(s["kw"].sum(), 1.0)
+    k_index = s["kfrac"][:, 0].astype(int)
+    assert np.allclose(s["eig"], k_index[:, None])  # k-points and their bands stay together
+    assert ds.n_k_used[0] == 8
+
+    fixed = BandDataset(str(path), max_k=8, resample_k=False)
+    assert np.array_equal(fixed[0]["kfrac"], fixed[0]["kfrac"])
+    # one atom in a 2 A cube: density 1/8 per A^3, x (4/3 pi 1^3) neighbours, / 2 per bond
+    assert np.isclose(ds.edge_estimate(1.0)[0], (1 / 8) * 4 / 3 * np.pi / 2)

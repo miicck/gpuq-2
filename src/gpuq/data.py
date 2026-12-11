@@ -184,8 +184,16 @@ class BandDataset(torch.utils.data.Dataset):
         split: str | None = None,
         limit: int | None = None,
         exclude_z: frozenset[int] | None = None,
+        max_k: int | None = None,
+        resample_k: bool = True,
     ):
-        """exclude_z drops every structure containing any of these atomic numbers."""
+        """
+        exclude_z: drop every structure containing any of these atomic numbers.
+        max_k: structures with more k-points use a random subset of this many (weights
+            renormalised). Some calculations have meshes of >10^4 k-points, which would otherwise
+            dominate memory. resample_k=True draws a new subset on every access (training);
+            False fixes one subset per structure (stable validation metrics).
+        """
         df = pl.read_parquet(path)
         if split is not None:
             df = df.filter(pl.col("split") == split)
@@ -204,19 +212,34 @@ class BandDataset(torch.utils.data.Dataset):
         self.eig = _Ragged(df["eig"], np.float32)
         self.n_atoms = np.diff(self.z.offsets)
         self.n_k = np.diff(self.kw.offsets)
+        self.max_k, self.resample_k = max_k, resample_k
+        self.n_k_used = self.n_k if max_k is None else np.minimum(self.n_k, max_k)
+        lat = self.lattice.flat.reshape(-1, 3, 3)
+        self.volume = np.abs(np.linalg.det(lat))
+
+    def edge_estimate(self, cutoff: float) -> np.ndarray:
+        """Expected number of (canonical) bonds within the cutoff, from each cell's density."""
+        density = self.n_atoms / self.volume
+        return self.n_atoms * density * (4 / 3) * np.pi * cutoff**3 / 2
 
     def __len__(self) -> int:
         return len(self.ids)
 
     def __getitem__(self, i: int) -> dict:
+        kfrac, kw = self.kfrac[i], self.kw[i]
+        eig = self.eig[i].reshape(self.n_k[i], self.nb[i])
+        if self.max_k is not None and self.n_k[i] > self.max_k:
+            rng = np.random.default_rng(None if self.resample_k else i)
+            sel = np.sort(rng.choice(self.n_k[i], self.max_k, replace=False))
+            kfrac, kw, eig = kfrac[sel], kw[sel] / kw[sel].sum(), eig[sel]
         return {
             "id": self.ids[i],
             "z": self.z[i],
             "frac": self.frac[i],
             "lattice": self.lattice[i],
-            "kfrac": self.kfrac[i],
-            "kw": self.kw[i],
-            "eig": self.eig[i].reshape(self.n_k[i], self.nb[i]),
+            "kfrac": kfrac,
+            "kw": kw,
+            "eig": eig,
             "e_max": self.e_max[i],
         }
 
@@ -309,31 +332,34 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
     """
     Batches of similarly-sized structures, each capped in padded cost.
 
-    A batch is padded to its largest k-mesh (K) and largest cell (A atoms), so the dominant
-    tensors scale as S * K * (A^2 [dense H] + edges_per_atom * A [per-bond Bloch phases]).
-    Structures are shuffled, then sorted by size within pools of `pool` batches so that
-    neighbours in a batch are alike, then packed greedily under `max_cost`.
+    A batch is padded to its largest k-mesh (K) and largest cell (A atoms). The dominant tensors
+    are the dense Hamiltonians, S * K * A^2 atom-pair blocks, and the per-bond Bloch phases,
+    K * sum(bonds) blocks, so cost = K * (S * A^2 + sum(bonds)). Structures are shuffled, sorted
+    by size within pools of `pool` batches so that batch-mates are alike, then packed greedily
+    under `max_cost`.
     """
 
     def __init__(
         self,
         n_atoms: np.ndarray,
         n_k: np.ndarray,
+        n_bonds: np.ndarray,
         max_cost: float,
         max_batch: int = 64,
         shuffle: bool = True,
-        edges_per_atom: float = 64.0,
         pool: int = 50,
         seed: int = 0,
     ):
         self.n_atoms, self.n_k = np.asarray(n_atoms), np.asarray(n_k)
+        self.n_bonds = np.asarray(n_bonds, dtype=np.float64)
         self.max_cost, self.max_batch, self.shuffle = max_cost, max_batch, shuffle
-        self.edges_per_atom, self.pool, self.seed = edges_per_atom, pool, seed
+        self.pool, self.seed = pool, seed
         self.epoch = 0
         self._len = len(self._batches(np.random.default_rng(seed)))
 
-    def cost(self, n_structs: int, k_max: int, a_max: int) -> float:
-        return n_structs * k_max * (a_max * a_max + self.edges_per_atom * a_max)
+    @staticmethod
+    def cost(n_structs: int, k_max: int, a_max: int, bonds: float) -> float:
+        return k_max * (n_structs * a_max * a_max + bonds)
 
     def _batches(self, rng: np.random.Generator) -> list[list[int]]:
         order = rng.permutation(len(self.n_atoms)) if self.shuffle else np.arange(len(self.n_atoms))
@@ -342,16 +368,17 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
         for c in range(0, len(order), chunk):
             idx = order[c : c + chunk]
             idx = idx[np.lexsort((self.n_k[idx], self.n_atoms[idx]))]
-            cur, k_max, a_max = [], 0, 0
+            cur, k_max, a_max, bonds = [], 0, 0, 0.0
             for i in idx:
                 k, a = max(k_max, self.n_k[i]), max(a_max, self.n_atoms[i])
+                b = bonds + self.n_bonds[i]
                 if cur and (
-                    len(cur) >= self.max_batch or self.cost(len(cur) + 1, k, a) > self.max_cost
+                    len(cur) >= self.max_batch or self.cost(len(cur) + 1, k, a, b) > self.max_cost
                 ):
                     batches.append(cur)
-                    cur, k, a = [], self.n_k[i], self.n_atoms[i]
+                    cur, k, a, b = [], self.n_k[i], self.n_atoms[i], self.n_bonds[i]
                 cur.append(int(i))
-                k_max, a_max = k, a
+                k_max, a_max, bonds = k, a, b
             if cur:
                 batches.append(cur)
         if self.shuffle:
@@ -375,7 +402,9 @@ def make_loader(
     max_batch: int = 64,
     workers: int = 8,
 ) -> torch.utils.data.DataLoader:
-    sampler = SizeBucketBatchSampler(ds.n_atoms, ds.n_k, max_cost, max_batch, shuffle)
+    sampler = SizeBucketBatchSampler(
+        ds.n_atoms, ds.n_k_used, ds.edge_estimate(cutoff), max_cost, max_batch, shuffle
+    )
     return torch.utils.data.DataLoader(
         ds,
         batch_sampler=sampler,
