@@ -5,12 +5,29 @@ import csv
 import math
 import os
 import time
+from datetime import datetime, timedelta
 
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
 from gpuq.loss import WindowedBandLoss
 from gpuq.model import ModelConfig, TightBindingModel
+
+
+def parse_deadline(text: str, now: datetime | None = None) -> datetime:
+    """
+    A training deadline: "HH:MM" (its next occurrence), an ISO date-time, or a duration from
+    now such as "+90s", "+30m" or "+11h".
+    """
+    now = now or datetime.now()
+    if text.startswith("+"):
+        units = {"s": 1, "m": 60, "h": 3600}
+        return now + timedelta(seconds=float(text[1:-1]) * units[text[-1]])
+    if len(text) <= 5 and ":" in text:
+        hh, mm = map(int, text.split(":"))
+        t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        return t if t > now else t + timedelta(days=1)
+    return datetime.fromisoformat(text)
 
 
 def _parse_bool(x: str) -> bool:
@@ -90,6 +107,13 @@ def main():
     )
     p.add_argument("--epochs", type=float, default=10.0)
     p.add_argument(
+        "--until",
+        default=None,
+        help="train until this wall-clock deadline instead of for --epochs: HH:MM (next "
+        "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
+        "time, and the final full validation is budgeted to finish by the deadline.",
+    )
+    p.add_argument(
         "--max-cost",
         type=float,
         default=5e5,
@@ -153,11 +177,22 @@ def main():
     loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     total = int(a.epochs * len(train_dl))
+    step, best = 0, float("inf")
+    t0 = time.time()
+    deadline = parse_deadline(a.until).timestamp() if a.until else None
+    if deadline is not None:
+        print(f"Training until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")
+    final_val_time = 0.0  # estimate of the final full validation, scaled from the subset
+
+    def progress() -> float:
+        """Fraction of training done: by steps, or by wall-clock time with --until."""
+        if deadline is None:
+            return min(step, total) / total
+        return min(1.0, (time.time() - t0) / max(deadline - final_val_time - t0, 1e-9))
+
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
-        lambda s: (
-            min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(s, total) / total))
-        ),
+        lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * progress())),
     )
 
     log_path = os.path.join(a.out, "log.csv")
@@ -190,7 +225,6 @@ def main():
             os.path.join(a.out, name),
         )
 
-    step, best, t0 = 0, float("inf"), time.time()
     run_loss = run_w1 = 0.0
     run_n = n_skipped = 0
     run_shifted = 0.0
@@ -199,7 +233,7 @@ def main():
     win_structs, win_t0 = 0, time.time()
     csv_structs, csv_time = 0, 0.0
     model.train()
-    while step < total:
+    while progress() < 1:
         for batch in train_dl:
             batch = to_device(batch, device)
             try:
@@ -227,15 +261,17 @@ def main():
             run_w1 += float(out["w1"].mean())
             run_n += 1
             win_structs += len(batch["n_atoms"])
+            finished = progress() >= 1
 
-            if step % 100 == 0 or step % a.eval_every == 0 or step == total:
+            if step % 100 == 0 or step % a.eval_every == 0 or finished:
                 dt = time.time() - win_t0
                 sps = win_structs / max(dt, 1e-9)
                 csv_structs, csv_time = csv_structs + win_structs, csv_time + dt
                 win_structs, win_t0 = 0, time.time()
             if step % 100 == 0:
                 print(
-                    f"step {step}/{total} ep {step / len(train_dl):.2f} "
+                    (f"step {step}/{total} " if deadline is None else f"step {step} ")
+                    + f"({progress():.1%}) ep {step / len(train_dl):.2f} "
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
                     f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
@@ -243,9 +279,11 @@ def main():
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
                 )
-            if step % a.eval_every == 0 or step == total:
-                final = step == total
-                v = evaluate(model, val_dl if final else val_sub_dl, loss_fn, device)
+            if step % a.eval_every == 0 or finished:
+                t_val = time.time()
+                v = evaluate(model, val_dl if finished else val_sub_dl, loss_fn, device)
+                if not finished:  # budget the full validation (+20%) before the deadline
+                    final_val_time = 1.2 * (time.time() - t_val) * len(val_ds) / len(val_sub)
                 print(
                     f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
                     f"w1(E_F+-1eV) {v['w1_fermi']:.4f}",
@@ -274,7 +312,7 @@ def main():
                 if v["loss"] < best:
                     best = v["loss"]
                     save("best.pt", {"val": v})
-            if step >= total:
+            if finished:
                 break
     print(f"Done: best val loss {best:.4f}; checkpoints in {a.out}")
 

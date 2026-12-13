@@ -31,7 +31,9 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
     pl.DataFrame(recs).write_parquet(path)
 
 
-@pytest.mark.parametrize("extra", [[], ["--exclude-f-block"], ["--overlap", "True"]])
+@pytest.mark.parametrize(
+    "extra", [[], ["--exclude-f-block"], ["--overlap", "True"], ["--until", "+4s"]]
+)
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     from gpuq import evaluate, train
 
@@ -116,3 +118,15 @@ def test_checkpoints_from_before_new_config_fields_still_load(tmp_path):
     torch.save({"model": model.state_dict(), "model_config": old_cfg}, tmp_path / "old.pt")
     loaded, _ = load_checkpoint(str(tmp_path / "old.pt"))
     assert loaded.shift_head is None and loaded.overlap_head is None
+
+
+def test_parse_deadline():
+    from datetime import datetime
+
+    from gpuq.train import parse_deadline
+
+    now = datetime(2026, 12, 13, 22, 0)
+    assert parse_deadline("09:00", now) == datetime(2026, 12, 14, 9, 0)
+    assert parse_deadline("23:30", now) == datetime(2026, 12, 13, 23, 30)
+    assert parse_deadline("+90m", now) == datetime(2026, 12, 13, 23, 30)
+    assert parse_deadline("2026-12-15T08:00", now) == datetime(2026, 12, 15, 8, 0)
