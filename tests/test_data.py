@@ -1,7 +1,7 @@
 import numpy as np
 from ase.neighborlist import neighbor_list as ase_neighbor_list
 
-from gpuq.data import HARTREE_EV, canonical_mask, neighbor_list, process_row
+from gpuq.data import RYDBERG_EV, canonical_mask, neighbor_list, process_row
 
 
 def test_neighbor_list_matches_ase():
@@ -34,7 +34,7 @@ def test_canonical_mask_picks_one_of_each_bond_direction():
 
 def test_process_row_converts_units_and_windows_bands():
     a = 3.0
-    # 3 bands at 2 k-points, Hartree; E_F = 0.5 Ha
+    # 3 bands at 2 k-points, Rydberg; E_F = 0.5 Ry
     eig = np.array([[-1.0, 0.45, 0.6], [-0.9, 0.5, 0.65]])
     row = {
         "id": "abc",
@@ -48,14 +48,14 @@ def test_process_row_converts_units_and_windows_bands():
         "atom fractional coordinates": [[0, 0, 0]],
     }
     rec = process_row(row, e_lo=-8.0, e_hi=4.0)
-    # band 0 is ~-40 eV: dropped; bands 1,2 kept
+    # band 0 is ~-20 eV: dropped; bands 1,2 kept
     assert rec["nb"] == 2
     got = np.array(rec["eig"]).reshape(2, 2)
-    assert np.allclose(got, (eig[:, 1:] - 0.5) * HARTREE_EV, atol=1e-4)
+    assert np.allclose(got, (eig[:, 1:] - 0.5) * RYDBERG_EV, atol=1e-4)
     assert np.allclose(np.array(rec["kfrac"]).reshape(2, 3), [[0, 0, 0], [0.25, 0, 0]])
     assert np.allclose(rec["kw"], [0.25, 0.75])
-    # top band minimum is 0.1 Ha = 2.72 eV above E_F, so window is cut below that
-    assert np.isclose(rec["e_max"], 0.1 * HARTREE_EV - 0.25, atol=1e-6)
+    # top band minimum is 0.1 Ry = 1.36 eV above E_F, so window is cut below that
+    assert np.isclose(rec["e_max"], 0.1 * RYDBERG_EV - 0.25, atol=1e-6)
 
 
 def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():

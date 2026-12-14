@@ -15,7 +15,9 @@ import polars as pl
 import torch
 from tqdm import tqdm
 
-HARTREE_EV = 27.211386245988
+# epcdata's xml eigenvalues and Fermi energies are in Rydberg (check: elemental Al's occupied
+# bandwidth comes out at 11.1 eV, the known DFT value; Hartree would give 22 eV)
+RYDBERG_EV = 13.605693122994
 
 # ---------------------------------------------------------------------------------------------
 # Preparation
@@ -51,7 +53,7 @@ def process_row(row: dict, e_lo: float, e_hi: float, margin: float = 1.0) -> dic
         return None  # xml cell is not the stored cell
     kfrac = np.asarray(row["xml k points"], dtype=np.float64) @ np.linalg.inv(B)
     eig = np.asarray(row["xml eigenvalues"], dtype=np.float64) - row["xml fermi energy"]
-    eig *= HARTREE_EV
+    eig *= RYDBERG_EV
     if eig.ndim != 2 or eig.shape[0] != kfrac.shape[0] or np.any(np.diff(eig, axis=1) < -1e-6):
         return None
     # DFT bands are only complete up to the highest computed band
