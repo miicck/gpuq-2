@@ -18,12 +18,15 @@ dependencies = [
     "epcdata",
     "scipy>=1.17.1",
     "spglib>=2.8.0",
+    "pyqtgraph>=0.14.0",
+    "pyside6>=6.12.1",
 ]
 
 [project.scripts]
 gpuq-prepare = "gpuq.prepare:main"
 gpuq-train = "gpuq.train:main"
 gpuq-eval = "gpuq.evaluate:main"
+gpuq-plot-training = "gpuq.plot_training:main"
 
 [dependency-groups]
 dev = ["pytest", "ruff"]

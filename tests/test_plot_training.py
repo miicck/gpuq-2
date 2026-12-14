@@ -1,0 +1,55 @@
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from gpuq.plot_training import BatchLogReader, rolling
+
+HEADER = "structures,is_training,loss,w1,w1_fermi,lr,time\n"
+
+
+def test_reader_is_incremental_and_waits_for_whole_lines(tmp_path):
+    path = tmp_path / "batches.csv"
+    path.write_text(HEADER + "10,1,2.0,1.0,3.0,1e-4,1.0\n20,1,1.8,0.9,2.9,1e-4,2.0\n5,0,1.5")
+    r = BatchLogReader(str(path))
+    assert r.read()
+    x, y = r.curve(True, "w1")
+    assert x.tolist() == [10, 30] and y.tolist() == [1.0, 0.9]
+    assert r.curve(False, "w1")[0].size == 0  # the partial validation line is not read yet
+    with open(path, "a") as f:
+        f.write(",0.7,2.5,1e-4,9.0\n10,1,1.7,0.8,2.8,1e-4,10.0\n")
+    assert r.read()
+    xv, yv = r.curve(False, "w1")
+    assert xv.tolist() == [30] and yv.tolist() == [0.7]  # at the structures seen so far
+    x, _ = r.curve(True, "w1")
+    assert x.tolist() == [10, 30, 40]
+    _, sps = r.curve(True, "sps")
+    assert np.allclose(sps, [10.0, 20.0, 10.0])  # validation time is not counted
+    assert not r.read()  # nothing new
+
+
+def test_reader_handles_missing_file(tmp_path):
+    assert not BatchLogReader(str(tmp_path / "nope.csv")).read()
+
+
+def test_rolling_mean_and_median():
+    y = np.array([1.0, 2.0, 3.0, 10.0])
+    assert np.allclose(rolling(y, 2), [1.0, 1.5, 2.5, 6.5])
+    assert np.allclose(rolling(y, 3, "median"), [1.0, 1.5, 2.0, 3.0])
+    assert rolling(y, 1) is y
+
+
+def test_save_renders_an_image_offscreen(tmp_path):
+    pytest.importorskip("pyqtgraph")
+    run = tmp_path / "run"
+    run.mkdir()
+    rows = [f"{8},1,{2 - i / 100},{1 - i / 200},{2.5},1e-4,{i}" for i in range(100)]
+    (run / "batches.csv").write_text(HEADER + "\n".join(rows) + "\n64,0,1.0,0.5,2.0,1e-4,101\n")
+    out = tmp_path / "plot.png"
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    cmd = [sys.executable, "-m", "gpuq.plot_training", str(run), "--save", str(out)]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr
+    assert out.exists() and out.stat().st_size > 1000

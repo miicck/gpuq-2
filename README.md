@@ -29,6 +29,9 @@ uv run gpuq-train --out runs/my-run --exclude-f-block \
 
 # 3. Evaluate on the test split: metrics plus band plots with DFT points on the path
 uv run gpuq-eval runs/my-run/best.pt --split test --n-plots 12
+
+# Live training curves (in another terminal, while training runs)
+uv run gpuq-plot-training runs/my-run
 ```
 
 - **Training length:** `--until` takes `HH:MM` (the next occurrence of that time), an ISO
@@ -44,6 +47,12 @@ uv run gpuq-eval runs/my-run/best.pt --split test --n-plots 12
   validation W1 and training throughput (`train_sps`). Progress goes to stdout.
 - **Long runs:** to keep training after the terminal closes, wrap the command:
   `setsid nohup <command> > runs/my-run.out 2>&1 < /dev/null &`.
+- **Live plotting:** `gpuq-plot-training` reads the run's per-batch log, `batches.csv`,
+  re-reading it every `--refresh` seconds (default 10). The x-axis is training structures seen.
+  Controls pick the metric (W1, W1 near E_F, loss, learning rate, throughput), a rolling mean or
+  median, the last N structures, a percentile y-autoscale and a log y-axis. Training batches
+  are drawn raw (grey) and smoothed (red), with validation passes as blue points.
+  `--save plot.png` renders once to an image without a display.
 - **Evaluation:** `gpuq-eval` writes `metrics.json`, `per_structure.npz` and band plots to
   `<checkpoint dir>/eval/`. On the band path, DFT eigenvalues are shown wherever a DFT k-point,
   or one of its symmetry images, lies within `--k-tol` (fractional coordinates, default 0.01)
