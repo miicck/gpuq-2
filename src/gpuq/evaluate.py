@@ -64,7 +64,11 @@ def dft_on_path(
 
 
 @torch.no_grad()
-def plot_structure(model, sample, device, path, e_lo, e_hi):
+def plot_structure(model, sample, device, path, e_lo, e_hi, full_k=None, k_tol=0.01):
+    """
+    full_k: optional (kfrac, eig) on the structure's whole DFT k-mesh, used to place DFT points
+    on the band path (sample's own k-points may be a subset).
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -74,7 +78,7 @@ def plot_structure(model, sample, device, path, e_lo, e_hi):
     batch = to_device(collate([sample], model.cfg.neighbors), device)
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [2, 1]})
 
-    # Left: TB along a high-symmetry path (DFT is only available on the irreducible k-mesh)
+    # Left: TB along a high-symmetry path, with DFT where a DFT k-point lies on the path
     ax = axes[0]
     try:
         bp = Cell(sample["lattice"]).bandpath(npoints=200)
@@ -82,6 +86,15 @@ def plot_structure(model, sample, device, path, e_lo, e_hi):
         eps = model(batch, kfrac=k)[0].cpu().numpy()
         x, X, labels = bp.get_linear_kpoint_axis()
         ax.plot(x, eps, color="C0", lw=1)
+        dk, de = full_k if full_k is not None else (sample["kfrac"], sample["eig"])
+        hit, eig = dft_on_path(
+            bp.kpts, dk, de, sample["lattice"], sample["frac"], sample["z"], tol=k_tol
+        )
+        ax.plot(np.repeat(x[hit], eig.shape[1]), eig.ravel(), "k.", ms=3)
+        ax.plot([], [], color="C0", label="TB")
+        ax.plot([], [], "k.", label=f"DFT (k within {k_tol:g})")
+        ax.axhline(sample["e_max"], color="r", lw=0.5, label="DFT bands complete below")
+        ax.legend(loc="lower right", fontsize=8)
         ax.set_xticks(X, [lb.replace("G", r"$\Gamma$") for lb in labels])
         for xx in X:
             ax.axvline(xx, color="0.8", lw=0.5)
@@ -119,6 +132,13 @@ def main():
     p.add_argument("--split", default="test")
     p.add_argument("--out", default=None, help="defaults to <checkpoint dir>/eval")
     p.add_argument("--n-plots", type=int, default=12)
+    p.add_argument(
+        "--k-tol",
+        type=float,
+        default=0.01,
+        help="plot DFT on the band path where a DFT k-point (or a symmetry image) is within "
+        "this fractional-coordinate distance of a path point",
+    )
     p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
     p.add_argument("--max-cost", type=float, default=5e5, help="padded-size budget per batch")
     p.add_argument("--workers", type=int, default=8)
@@ -159,7 +179,9 @@ def main():
     picks = order[np.linspace(0, len(order) - 1, a.n_plots).astype(int)]
     index = {id_: i for i, id_ in enumerate(ds.ids)}
     for rank, i in enumerate(picks):
-        smp = ds[index[ids[i]]]
+        j = index[ids[i]]
+        smp = ds[j]
+        full_k = (ds.kfrac[j], ds.eig[j].reshape(ds.n_k[j], ds.nb[j]))
         plot_structure(
             model,
             smp,
@@ -167,6 +189,8 @@ def main():
             os.path.join(out, f"bands_{rank:02d}_w1_{w1[i]:.3f}.png"),
             args["e_lo"],
             args["e_hi"],
+            full_k=full_k,
+            k_tol=a.k_tol,
         )
     print(f"Wrote metrics and {len(picks)} plots to {out}")
 
