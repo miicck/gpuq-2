@@ -1,0 +1,65 @@
+# gpuq
+
+A machine-learned tight-binding model of electronic band structures. A graph neural network
+predicts Slater–Koster hopping and overlap integrals, and on-site energies, for each structure.
+Bands come from solving the (non-orthogonal) tight-binding problem H c = ε S c. The model is
+trained on the DFT eigenvalues in the epcdata xml dataset.
+
+## Setup
+
+```bash
+uv sync
+```
+
+This requires the epcdata repository checked out at `../epcdata`, with its local dataset
+available.
+
+## Usage
+
+Run these from the repo root:
+
+```bash
+# 1. Build the training data (only after the data or the units change; takes about 2 minutes)
+uv run gpuq-prepare                      # writes data/bands.parquet
+
+# 2. Train
+uv run gpuq-train --out runs/my-run --exclude-f-block \
+    --until 09:00 --lr 3e-4 --warmup 1000 --eval-every 5000 \
+    --hidden 256 --n-layers 6 --overlap True
+
+# 3. Evaluate on the test split: metrics plus band plots with DFT points on the path
+uv run gpuq-eval runs/my-run/best.pt --split test --n-plots 12
+```
+
+- **Training length:** `--until` takes `HH:MM` (the next occurrence of that time), an ISO
+  date-time, or a duration such as `+1h`. The learning-rate schedule follows the clock, and
+  training stops in time for a final full validation. Use `--epochs N` instead to train for a
+  fixed number of epochs.
+- **Option defaults:** the model defaults are smaller (`--hidden 128 --n-layers 4`),
+  `--overlap` defaults to True, `--lr` to 1e-3 and `--warmup` to 1000.
+- **Quick test:** add `--limit 50000` to train on a random subset.
+- **GPU memory:** capped at 35% of the GPU (`--gpu-mem-fraction`). `--max-cost` (default 5e5)
+  limits batch size; the model above peaks at about 5 GiB.
+- **Outputs:** the run directory gets `best.pt`, `last.pt` and `log.csv`. The log includes
+  validation W1 and training throughput (`train_sps`). Progress goes to stdout.
+- **Long runs:** to keep training after the terminal closes, wrap the command:
+  `setsid nohup <command> > runs/my-run.out 2>&1 < /dev/null &`.
+- **Evaluation:** `gpuq-eval` writes `metrics.json`, `per_structure.npz` and band plots to
+  `<checkpoint dir>/eval/`. On the band path, DFT eigenvalues are shown wherever a DFT k-point,
+  or one of its symmetry images, lies within `--k-tol` (fractional coordinates, default 0.01)
+  of the path.
+
+Every command takes `--help`.
+
+## Metric
+
+W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (default
+−8 to +4 eV about the Fermi level), where N(E) counts states below E. It is averaged over
+k-points and normalised by the number of states in the window. It needs no matching of
+predicted bands to DFT bands.
+
+## Tests
+
+```bash
+uv run pytest
+```
