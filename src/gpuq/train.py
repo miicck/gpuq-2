@@ -170,6 +170,13 @@ def main():
         help="--loss band: error (eV) above which the per-band loss grows linearly",
     )
     p.add_argument(
+        "--band-taper",
+        type=float,
+        default=1.0,
+        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
+        "distance d (eV) from it (0: ignore them)",
+    )
+    p.add_argument(
         "--overlap-penalty",
         type=float,
         default=10.0,
@@ -210,7 +217,11 @@ def main():
 
     if a.loss == "band":
         loss_fn = BandMatchedLoss(
-            a.e_lo, a.e_hi, fermi_weight=a.fermi_weight, huber_delta=a.huber_delta
+            a.e_lo,
+            a.e_hi,
+            fermi_weight=a.fermi_weight,
+            huber_delta=a.huber_delta,
+            taper=a.band_taper,
         ).to(device)
     else:
         loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)

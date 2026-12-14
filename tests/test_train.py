@@ -33,7 +33,14 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
 
 @pytest.mark.parametrize(
     "extra",
-    [[], ["--exclude-f-block"], ["--overlap", "True"], ["--until", "+4s"], ["--loss", "band"]],
+    [
+        [],
+        ["--exclude-f-block"],
+        ["--overlap", "True"],
+        ["--until", "+4s"],
+        ["--loss", "band"],
+        ["--loss", "band", "--band-taper", "0"],
+    ],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     from gpuq import evaluate, train

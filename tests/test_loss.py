@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from gpuq.loss import WindowedBandLoss
@@ -142,11 +144,11 @@ def test_band_matched_error_finds_the_offset_and_ignores_padding():
     from gpuq.loss import band_matched_error
 
     eig, batch = make_batch(S=1, K=3, B=6)
-    deep = torch.full((1, 3, 2), -20.0)  # TB-only bands below (e.g. semicore DFT doesn't store)
+    deep = torch.full((1, 3, 2), -20.0)  # TB-only deep bands with no stored DFT partner
     pad = torch.full((1, 3, 2), 100.0)  # TB padding orbitals
     tb = torch.cat([deep, eig + 0.1, pad], -1)
     out = band_matched_error(tb, batch)
-    assert out["offset"][0] == 2
+    assert out["offset"][0] == 2  # TB band i + 2 <-> DFT band i
     assert abs(out["mae"][0] - 0.1) < 1e-6 and abs(out["rmse"][0] - 0.1) < 1e-6
 
 
@@ -155,11 +157,11 @@ def test_band_matched_error_charges_a_band_in_the_gap_its_full_displacement():
 
     eig, batch = make_batch(S=1, K=2, B=4)
     tb = eig.clone()
-    tb[..., 3] = eig[..., 3] - 2.0  # top band pulled 2 eV down (stays sorted only if gap > 2)
+    tb[..., 3] = eig[..., 3] - 2.0
     tb = tb.sort(-1).values
     out = band_matched_error(tb, batch)
     assert out["offset"][0] == 0
-    assert out["mae"][0] > 0.3  # 2 eV over 4 bands, at least, for the displaced band
+    assert out["mae"][0] > 0.3
 
 
 def test_band_matched_error_k_weights_and_dft_padding():
@@ -169,41 +171,62 @@ def test_band_matched_error_k_weights_and_dft_padding():
     tb = torch.tensor([[[-1.0, 1.0, 5.0], [-1.0, 2.0, 5.0]]])
     batch = {"eig": eig, "kw": torch.tensor([[0.75, 0.25]]), "e_max": torch.tensor([4.0])}
     out = band_matched_error(tb, batch)
-    assert out["offset"][0] == 0
-    assert abs(out["mae"][0] - 0.25 * 1.0 / 2) < 1e-6  # only k=1 band 2 is off, by 1 eV
+    assert out["offset"][0] == 0 and out["violations"][0] == 0
+    # pairs in the window: both bands at both k; only k=1 band 2 is off, by 1 eV
+    assert abs(out["mae"][0] - 0.25 * 1.0 / 2) < 1e-6
 
 
-def test_band_matched_error_skips_dft_bands_wholly_outside_the_window():
+def test_dft_bands_without_a_tb_partner_are_free_at_the_ends():
     from gpuq.loss import band_matched_error
 
-    # DFT: a band below e_lo, two in the window (one poking above e_max), one wholly above e_max
+    # DFT: a deep band (no TB partner), two in the window, one wholly above e_max
     eig = torch.tensor([[[-9.5, -2.0, 2.0, 5.0], [-9.0, -1.0, 3.5, 6.0]]])
     batch = {"eig": eig, "kw": torch.tensor([[0.5, 0.5]]), "e_max": torch.tensor([3.0])}
-    tb = torch.tensor([[[-2.0, 2.0, 10.0], [-1.0, 3.5, 10.0]]])  # no partner for -9.5 or 5.0
-    out = band_matched_error(tb, batch, e_lo=-8.0)
-    assert out["offset"][0] == 0 and out["mae"][0] < 1e-6
+    tb = torch.tensor([[[-2.0, 2.0, 10.0], [-1.0, 3.5, 10.0]]])
+    out = band_matched_error(tb, batch)
+    assert out["offset"][0] == -1 and out["violations"][0] == 0
+    assert out["mae"][0] < 1e-6  # the 10 vs 5-6 eV pair lies wholly outside the window
+
+
+def test_a_spurious_tb_band_inside_the_window_is_charged():
+    from gpuq.loss import band_matched_error
+
+    # DFT: a deep band and two in the window. TB has the two window bands plus an extra band
+    # at -7.5 eV, inside the window, with no DFT counterpart. It must be matched (DFT is complete
+    # below e_max), so either it pairs with the deep band or it pushes the others off by one.
+    eig = torch.tensor([[[-12.0, -3.0, 1.0]]])
+    batch = {"eig": eig, "kw": torch.tensor([[1.0]]), "e_max": torch.tensor([3.0])}
+    tb = torch.tensor([[[-7.5, -3.0, 1.0]]])
+    out = band_matched_error(tb, batch)
+    assert out["violations"][0] == 0 and out["offset"][0] == 0
+    assert out["mae"][0] > 1.0  # the -7.5 vs -12 eV pair counts: the TB band is in the window
 
 
 def test_band_matched_loss_is_zero_for_exact_bands_and_reports_w1():
     from gpuq.loss import BandMatchedLoss
 
     eig, batch = make_batch(S=2, K=3, B=6)
-    tb = torch.cat([torch.full((2, 3, 1), -20.0), eig, torch.full((2, 3, 2), 100.0)], -1)
+    deep = torch.full((2, 3, 1), -20.0)
+    tb = torch.cat([deep, eig, torch.full((2, 3, 2), 100.0)], -1)
     out = BandMatchedLoss()(tb, batch)
-    assert out["loss"] < 1e-10 and out["band_mae"].max() < 1e-6
+    assert out["loss"] < 1e-10
     assert out["w1"].shape == (2,) and out["w1"].max() < 1e-6
 
 
-def test_band_matched_loss_agrees_with_the_metric():
-    from gpuq.loss import BandMatchedLoss, band_matched_error
+def test_band_matched_loss_tapers_pairs_outside_the_window():
+    from gpuq.loss import BandMatchedLoss
 
-    eig, batch = make_batch(S=2, K=3, B=6)
-    tb = eig + 0.3 * torch.randn(eig.shape, generator=torch.Generator().manual_seed(1))
-    tb = torch.cat([tb.sort(-1).values, torch.full((2, 3, 2), 100.0)], -1)
-    out = BandMatchedLoss()(tb, batch)
-    ref = band_matched_error(tb, batch)
-    assert torch.allclose(out["band_mae"].float(), ref["mae"], atol=1e-5)
-    assert torch.allclose(out["band_rmse"].float(), ref["rmse"], atol=1e-5)
+    # one band in the window off by 0.5 eV; a deep band off by 0.5 eV, 2 eV below the window
+    eig = torch.tensor([[[-10.0, 0.0]]])
+    batch = {"eig": eig, "kw": torch.tensor([[1.0]]), "e_max": torch.tensor([3.0])}
+    tb = torch.tensor([[[-10.5, 0.5]]], requires_grad=True)
+    BandMatchedLoss(fermi_weight=0.0, taper=1.0)(tb, batch)["loss"].backward()
+    g = tb.grad[0, 0]
+    # weight of the deep pair: taper at the nearer energy (-10 eV, 2 eV out) = exp(-4)
+    assert abs(float(g[0] / g[1]) + math.exp(-4.0)) < 1e-4 * math.exp(-4.0)
+    tb.grad = None
+    BandMatchedLoss(fermi_weight=0.0, taper=0.0)(tb, batch)["loss"].backward()
+    assert tb.grad[0, 0, 0] == 0 and tb.grad[0, 0, 1] > 0
 
 
 def test_band_matched_loss_gradient_descent_recovers_dft_bands():
@@ -218,4 +241,6 @@ def test_band_matched_loss_gradient_descent_recovers_dft_bands():
         opt.zero_grad()
         loss_fn(tb.sort(-1).values, batch)["loss"].backward()
         opt.step()
-    assert loss_fn(tb.sort(-1).values, batch)["band_mae"][0] < 0.02
+    from gpuq.loss import band_matched_error
+
+    assert band_matched_error(tb.sort(-1).values, batch)["mae"][0] < 0.02

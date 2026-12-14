@@ -41,8 +41,10 @@ uv run gpuq-plot-training runs/my-run
 - **Option defaults:** the model defaults are smaller (`--hidden 128 --n-layers 4`),
   `--overlap` defaults to True, `--lr` to 1e-3 and `--warmup` to 1000.
 - **Loss:** `--loss w1` (default) trains on the windowed W1 below; `--loss band` trains on
-  bands matched by index (see Metric), with a Huber loss per matched band (quadratic below
-  `--huber-delta`, default 1 eV) and the same `--fermi-weight` emphasis near E_F. Either way,
+  bands matched by index (see Metric): the weighted mean Huber loss over matched pairs
+  (quadratic below `--huber-delta`, default 1 eV), with the same `--fermi-weight` emphasis near
+  E_F, and pairs outside the window tapered by exp(-(d/τ)²) at distance d from it
+  (`--band-taper` τ, default 1 eV; 0 ignores them). Either way,
   validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
   `log.csv`), and `best.pt` is chosen by the training loss on validation.
 - **Quick test:** add `--limit 50000` to train on a random subset.
@@ -76,10 +78,13 @@ and just outside on the other changes the state count for the rest of the window
 shift at an edge can cost as much as a band misplaced by several eV.
 
 `gpuq-eval` also reports a band-matched error (`band_mae_*`, `band_rmse_*`, in eV), as in gpuq:
-TB band i + o is compared with DFT band i at every k-point, with one index offset o per
-structure (the one with the lowest k-weighted squared error; it absorbs semicore or spare TB
-bands). DFT bands are chosen whole: a band counts if any part of it lies in the window, so every
-k-point compares the same bands and nothing crosses a window edge.
+TB band i + o is paired with DFT band i at every k-point, with one index offset o per structure.
+The data keeps every computed DFT band, so bands outside the window have their partners. Bands
+beyond the overlap at either end go unmatched, except that every DFT band with any part in the
+window must be matched (TB must reproduce it), and so must every TB band with any part below
+e_max (DFT is complete there, so a TB band there without a partner is spurious). The offset is
+the one with the fewest unmatched required bands, then the lowest weighted error. The error is
+k-weighted over matched pairs with either energy inside the window.
 
 ## Tests
 

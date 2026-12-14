@@ -116,63 +116,132 @@ class WindowedBandLoss(torch.nn.Module):
         return {"loss": loss, "w1": w1, "w1_fermi": w1_fermi, "pull": pull.detach()}
 
 
+def window_taper(e: torch.Tensor, e_lo: float, e_max: torch.Tensor, taper: float) -> torch.Tensor:
+    """1 inside (e_lo, e_max], exp(-(d / taper)^2) at distance d outside it (0 if taper is 0).
+    e_max broadcasts against e (one value per structure, shaped to match)."""
+    d = torch.clamp(e_lo - e, min=0) + torch.clamp(e - e_max, min=0)
+    if taper <= 0:
+        return (d == 0).to(e.dtype)
+    return torch.exp(-((d / taper) ** 2))
+
+
+def huber(x: torch.Tensor, delta: float | None) -> torch.Tensor:
+    """Huber loss of x (squared below delta, linear above); 0.5 x^2 if delta is None."""
+    if delta is None:
+        return 0.5 * x**2
+    a = x.abs()
+    return torch.where(a < delta, 0.5 * x**2, delta * (a - 0.5 * delta))
+
+
 @torch.no_grad()
 def match_bands(
     eps_tb: torch.Tensor,
     batch: dict,
     e_lo: float = -8.0,
+    taper: float = 1.0,
+    fermi_weight: float = 0.0,
+    fermi_width: float = 1.0,
+    huber_delta: float | None = None,
     tb_pad: float = 50.0,
     dft_pad: float = 500.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    k_chunk_elems: int = 2**23,
+) -> dict:
     """
-    Match TB bands to DFT bands by index, as in gpuq's BandMatcher.
+    Match TB bands to DFT bands by index, with one offset o per structure: TB band i + o is
+    paired with DFT band i at every k-point (both sides have a fixed number of bands at every k).
+    Bands beyond the overlap on either side go unmatched, but some must be matched:
 
-    Both sides have a fixed number of bands at every k-point, so TB band (i - i0) + o is paired
-    with DFT band i at every k, with one index offset o per structure: the offset with the
-    smallest k-weighted mean squared error. It absorbs bands one side has and the other lacks
-    (semicore, spare TB bands). DFT bands are selected whole: a band is compared at every k-point
-    if any part of it lies in the window (e_lo, e_max], so the set of bands is the same at every
-    k and nothing crosses a window edge (i0 is the first such band). If TB has fewer bands than
-    DFT, the best overlap of min(n_tb, n_dft) bands is used.
+    - every DFT band with any part in the window (e_lo, e_max]: TB must reproduce it;
+    - every TB band with any part at or below e_max: DFT is complete there, so it has a partner.
+
+    Other bands (semicore, DFT bands the TB basis lacks, TB bands above the computed DFT
+    spectrum) are free at the ends. The offset is the one with the fewest unmatched required
+    bands, then the lowest weighted mean pair loss, with weights from pair_weights (huber_delta
+    None: squared error).
 
     eps_tb (S, K, B_tb) sorted TB eigenvalues; batch padding (DFT eig >= dft_pad, TB eps >= tb_pad,
-    kw = 0) is ignored. Returns, per DFT band, the index of its TB partner (S, B_dft) (clamped
-    to a valid index where unmatched), whether it is matched (S, B_dft), and the offset o (S,).
+    kw = 0) is ignored. Returns "j": the TB partner of each DFT band (S, B_dft), clamped to a valid
+    index where unmatched; "matched" (S, B_dft); "offset" (S,); "violations" (S,): required bands
+    left unmatched (0 unless TB and DFT cannot be reconciled).
     """
     d, t, kw = batch["eig"].float(), eps_tb.detach().float(), batch["kw"].float()
     S, K, Bd = d.shape
     Bt = t.shape[-1]
     k_ok = (kw > 0).unsqueeze(-1)
-    w = kw / kw.sum(-1, keepdim=True).clamp(min=1e-12)
     d = torch.where(k_ok, d, 0.0)  # padded k-points: finite, and weightless
     t = torch.where(k_ok, t, 0.0)
-    # DFT bands to compare: real, and some part in the window. Sorted bands make this contiguous.
+    e_max = batch["e_max"].float()
     big = torch.finfo(d.dtype).max
     d_max = torch.where(k_ok, d, -big).amax(1)
     d_min = torch.where(k_ok, d, big).amin(1)
-    sel = (d_max < dft_pad) & (d_max > e_lo) & (d_min <= batch["e_max"].float().unsqueeze(-1))
-    nd = sel.sum(-1)
-    i0 = sel.int().argmax(-1)
-    # TB bands: real ones (padding sits above them), counted per structure
+    t_min = torch.where(k_ok, t, big).amin(1)
+    nd = (d_max < dft_pad).sum(-1)  # real bands come first, padding after
     nt = (t < tb_pad).all(1).sum(-1)
-    # cost[s, i, j] = sum_k w (d_i - t_j)^2
-    cost = (w[:, :, None, None] * (d.unsqueeze(-1) - t.unsqueeze(-2)) ** 2).sum(1)
-    rel = torch.arange(Bd, device=d.device) - i0.unsqueeze(-1)  # (S, Bd): i - i0
+    idx_d = torch.arange(Bd, device=d.device)
+    idx_t = torch.arange(Bt, device=d.device)
+    need_d = (idx_d < nd[:, None]) & (d_max > e_lo) & (d_min <= e_max[:, None])
+    need_t = (idx_t < nt[:, None]) & (t_min <= e_max[:, None])
+
+    # cost[s, i, j] and weight[s, i, j]: weighted pair loss and weight summed over k, in chunks
+    cost = d.new_zeros(S, Bd, Bt)
+    wsum = d.new_zeros(S, Bd, Bt)
+    kc = max(1, k_chunk_elems // max(S * Bd * Bt, 1))
+    for k0 in range(0, K, kc):
+        dk, tk = d[:, k0 : k0 + kc, :, None], t[:, k0 : k0 + kc, None, :]
+        w = pair_weights(
+            dk,
+            tk,
+            kw[:, k0 : k0 + kc, None, None],
+            kw.sum(-1)[:, None, None, None],
+            e_lo,
+            e_max[:, None, None, None],
+            taper,
+            fermi_weight,
+            fermi_width,
+        )
+        cost += (w * huber(tk - dk, huber_delta)).sum(1)
+        wsum += w.sum(1)
+
     offs = torch.arange(-Bd, Bt + 1, device=d.device)  # candidate offsets
-    j = rel.unsqueeze(1) + offs[None, :, None]  # (S, O, Bd)
-    pair = sel.unsqueeze(1) & (j >= 0) & (j < nt[:, None, None])
-    c = cost.unsqueeze(1).expand(S, len(offs), Bd, Bt)
-    c = c.gather(-1, j.clamp(0, Bt - 1).unsqueeze(-1)).squeeze(-1)
-    n = torch.minimum(nd, nt).clamp(min=1).float()
-    total = (c * pair).sum(-1) / n[:, None]  # (S, O)
-    lo_o = torch.minimum(torch.zeros_like(nt), nt - nd)
-    hi_o = torch.maximum(torch.zeros_like(nt), nt - nd)
-    allowed = (offs[None] >= lo_o[:, None]) & (offs[None] <= hi_o[:, None])
-    best = torch.where(allowed, total, float("inf")).argmin(-1)
+    j = idx_d[None, None, :] + offs[None, :, None]  # (1, O, Bd), broadcast over S
+    pair = (idx_d < nd[:, None])[:, None, :] & (j >= 0) & (j < nt[:, None, None])  # (S, O, Bd)
+    jc = j.clamp(0, Bt - 1).expand(S, -1, -1)
+    c = cost.unsqueeze(1).expand(S, len(offs), Bd, Bt).gather(-1, jc.unsqueeze(-1)).squeeze(-1)
+    w = wsum.unsqueeze(1).expand(S, len(offs), Bd, Bt).gather(-1, jc.unsqueeze(-1)).squeeze(-1)
+    mean = (c * pair).sum(-1) / (w * pair).sum(-1).clamp(min=1e-12)  # (S, O)
+    # required bands left out by each offset
+    miss_d = (need_d[:, None, :] & ~pair).sum(-1)
+    i_of_t = idx_t[None, None, :] - offs[None, :, None]  # DFT partner of each TB band
+    t_paired = (i_of_t >= 0) & (i_of_t < nd[:, None, None])
+    miss_t = (need_t[:, None, :] & ~t_paired).sum(-1)
+    viol = miss_d + miss_t
+    # fewest violations first, then the lowest mean loss
+    key = viol.double() * 1e12 + mean.double()
+    best = key.argmin(-1)
     offset = offs[best]
-    j = rel + offset.unsqueeze(-1)
-    matched = sel & (j >= 0) & (j < nt.unsqueeze(-1))
-    return j.clamp(0, Bt - 1), matched, offset
+    j = idx_d[None, :] + offset[:, None]
+    matched = (idx_d[None, :] < nd[:, None]) & (j >= 0) & (j < nt[:, None])
+    return {
+        "j": j.clamp(0, Bt - 1),
+        "matched": matched,
+        "offset": offset,
+        "violations": viol.gather(-1, best[:, None]).squeeze(-1),
+    }
+
+
+def pair_weights(
+    d, t, kw, kw_total, e_lo, e_max, taper, fermi_weight=0.0, fermi_width=1.0
+) -> torch.Tensor:
+    """
+    Weight of a (DFT, TB) pair at one k-point: normalised k-weight x Fermi emphasis at the DFT
+    energy x the window taper of whichever of the two energies is nearer the window, so a TB band
+    inside the window pays in full even if its DFT partner is far outside it.
+    """
+    w = kw / kw_total.clamp(min=1e-12)
+    w = w * torch.maximum(window_taper(d, e_lo, e_max, taper), window_taper(t, e_lo, e_max, taper))
+    if fermi_weight:
+        w = w * (1.0 + fermi_weight * torch.exp(-0.5 * (d / fermi_width) ** 2))
+    return w
 
 
 @torch.no_grad()
@@ -180,38 +249,53 @@ def band_matched_error(
     eps_tb: torch.Tensor,
     batch: dict,
     e_lo: float = -8.0,
+    taper: float = 1.0,
     tb_pad: float = 50.0,
     dft_pad: float = 500.0,
 ) -> dict:
     """
-    Band error with bands matched by index (see match_bands): per-structure "mae" and "rmse"
-    (eV, k-weighted, over matched bands; NaN if nothing matched) and the chosen "offset".
+    Band error with bands matched by index (see match_bands, matched with the given taper and
+    squared error). The error itself is a hard-window average: every matched (k, band) pair with
+    either energy inside (e_lo, e_max] counts, k-weighted. Returns per-structure "mae" and "rmse"
+    (eV; NaN if no pair is in the window), "offset" and "violations".
     """
-    j, m, offset = match_bands(eps_tb, batch, e_lo, tb_pad, dft_pad)
+    m = match_bands(eps_tb, batch, e_lo, taper, tb_pad=tb_pad, dft_pad=dft_pad)
     S, K, Bd = batch["eig"].shape
-    t = eps_tb.detach().double().gather(-1, j.unsqueeze(1).expand(S, K, Bd))
-    diff = torch.where(m.unsqueeze(1), t - batch["eig"].double(), 0.0)
-    w = batch["kw"].double() / batch["kw"].double().sum(-1, keepdim=True).clamp(min=1e-12)
-    n = m.sum(-1).double()
-    mae = (w.unsqueeze(-1) * diff.abs()).sum((1, 2)) / n
-    rmse = ((w.unsqueeze(-1) * diff**2).sum((1, 2)) / n).sqrt()
+    t = eps_tb.detach().double().gather(-1, m["j"].unsqueeze(1).expand(S, K, Bd))
+    d = batch["eig"].double()
+    kw = batch["kw"].double()
+    w = pair_weights(
+        d,
+        t,
+        kw[..., None],
+        kw.sum(-1)[:, None, None],
+        e_lo,
+        batch["e_max"].double()[:, None, None],
+        0.0,
+    )
+    w = w * m["matched"].unsqueeze(1)
+    diff = torch.where(w > 0, t - d, 0.0)
+    n = w.sum((1, 2))
+    mae = (w * diff.abs()).sum((1, 2)) / n
+    rmse = ((w * diff**2).sum((1, 2)) / n).sqrt()
     nan = torch.full_like(mae, float("nan"))
     return {
         "mae": torch.where(n > 0, mae, nan).float().cpu(),
         "rmse": torch.where(n > 0, rmse, nan).float().cpu(),
-        "offset": offset.float().cpu(),
+        "offset": m["offset"].float().cpu(),
+        "violations": m["violations"].float().cpu(),
     }
 
 
 class BandMatchedLoss(torch.nn.Module):
     """
-    Training loss on bands matched by index (see match_bands): a Huber loss on each matched
-    (TB, DFT) pair, weighted by the k-point weights and by the Fermi-level emphasis of
-    WindowedBandLoss.weight at the DFT energy, averaged over matched bands and structures. The
-    matching is chosen without gradient; the gradient flows through the matched TB energies.
+    Training loss on bands matched by index (see match_bands): per structure, the weighted mean
+    Huber loss over matched (k, band) pairs, with pair_weights (k-weight x Fermi emphasis x window
+    taper); the mean over structures. The offset is chosen by the same weighted loss, without
+    gradient; the gradient flows through the matched TB energies.
 
-    Also returns the W1 metrics (no gradient) and the band MAE/RMSE, so it can stand in for
-    WindowedBandLoss in the training loop.
+    Also returns the W1 metrics (no gradient), so it can stand in for WindowedBandLoss in the
+    training loop.
     """
 
     def __init__(
@@ -221,36 +305,47 @@ class BandMatchedLoss(torch.nn.Module):
         fermi_weight: float = 4.0,
         fermi_width: float = 1.0,
         huber_delta: float = 1.0,
+        taper: float = 1.0,
         tb_pad: float = 50.0,
     ):
         super().__init__()
         self.w1 = WindowedBandLoss(
             e_lo, e_hi, fermi_weight=fermi_weight, fermi_width=fermi_width, pad_above=tb_pad
         )
-        self.e_lo, self.huber_delta, self.tb_pad = e_lo, huber_delta, tb_pad
+        self.e_lo, self.huber_delta, self.taper, self.tb_pad = e_lo, huber_delta, taper, tb_pad
+        self.fermi_weight, self.fermi_width = fermi_weight, fermi_width
 
     def forward(self, eps_tb: torch.Tensor, batch: dict) -> dict:
         with torch.no_grad():
             w1 = self.w1(eps_tb.detach(), batch)
-        j, m, _ = match_bands(eps_tb, batch, self.e_lo, self.tb_pad)
+        m = match_bands(
+            eps_tb,
+            batch,
+            self.e_lo,
+            self.taper,
+            self.fermi_weight,
+            self.fermi_width,
+            self.huber_delta,
+            self.tb_pad,
+        )
         S, K, Bd = batch["eig"].shape
-        t = eps_tb.gather(-1, j.unsqueeze(1).expand(S, K, Bd))
+        t = eps_tb.gather(-1, m["j"].unsqueeze(1).expand(S, K, Bd))
         d = batch["eig"].to(t.dtype)
-        mask = m.unsqueeze(1).to(t.dtype)  # (S, 1, Bd)
         kw = batch["kw"].to(t.dtype)
-        kw = (kw / kw.sum(-1, keepdim=True).clamp(min=1e-12)).unsqueeze(-1)  # (S, K, 1)
-        d_safe = torch.where(mask > 0, d, t.detach())  # padding: zero error, finite
-        h = torch.nn.functional.huber_loss(t, d_safe, reduction="none", delta=self.huber_delta)
-        n = m.sum(-1).clamp(min=1).to(t.dtype)  # matched bands per structure
-        per_s = (kw * mask * self.w1.weight(d_safe) * h).sum((1, 2)) / n
         with torch.no_grad():
-            diff = (t - d_safe) * mask
-            mae = (kw * diff.abs()).sum((1, 2)) / n
-            rmse = ((kw * diff**2).sum((1, 2)) / n).sqrt()
-        return {
-            "loss": per_s.mean(),
-            "w1": w1["w1"],
-            "w1_fermi": w1["w1_fermi"],
-            "band_mae": mae,
-            "band_rmse": rmse,
-        }
+            w = pair_weights(
+                d,
+                t.detach(),
+                kw[..., None],
+                kw.sum(-1)[:, None, None],
+                self.e_lo,
+                batch["e_max"].to(t.dtype)[:, None, None],
+                self.taper,
+                self.fermi_weight,
+                self.fermi_width,
+            )
+            w = w * m["matched"].unsqueeze(1)
+            w = w / w.sum((1, 2), keepdim=True).clamp(min=1e-12)  # weighted mean per structure
+        diff = torch.where(w > 0, t - d, 0.0)  # padding: zero error, finite gradient
+        per_s = (w * huber(diff, self.huber_delta)).sum((1, 2))
+        return {"loss": per_s.mean(), "w1": w1["w1"], "w1_fermi": w1["w1_fermi"]}
