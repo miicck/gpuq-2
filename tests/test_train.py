@@ -32,7 +32,8 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
 
 
 @pytest.mark.parametrize(
-    "extra", [[], ["--exclude-f-block"], ["--overlap", "True"], ["--until", "+4s"]]
+    "extra",
+    [[], ["--exclude-f-block"], ["--overlap", "True"], ["--until", "+4s"], ["--loss", "band"]],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     from gpuq import evaluate, train
@@ -75,6 +76,7 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     assert log[0].startswith("step,") and len(log) >= 2
     rows = list(csv.DictReader(log))
     assert all(float(r["train_sps"]) > 0 for r in rows)
+    assert all(float(r["val_band_mae"]) >= 0 for r in rows)
     batches = list(csv.DictReader((out / "batches.csv").read_text().splitlines()))
     train_rows = [r for r in batches if r["is_training"] == "1"]
     val_rows = [r for r in batches if r["is_training"] == "0"]

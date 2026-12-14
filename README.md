@@ -40,6 +40,11 @@ uv run gpuq-plot-training runs/my-run
   fixed number of epochs.
 - **Option defaults:** the model defaults are smaller (`--hidden 128 --n-layers 4`),
   `--overlap` defaults to True, `--lr` to 1e-3 and `--warmup` to 1000.
+- **Loss:** `--loss w1` (default) trains on the windowed W1 below; `--loss band` trains on
+  bands matched by index (see Metric), with a Huber loss per matched band (quadratic below
+  `--huber-delta`, default 1 eV) and the same `--fermi-weight` emphasis near E_F. Either way,
+  validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
+  `log.csv`), and `best.pt` is chosen by the training loss on validation.
 - **Quick test:** add `--limit 50000` to train on a random subset.
 - **GPU memory:** capped at 35% of the GPU (`--gpu-mem-fraction`). `--max-cost` (default 5e5)
   limits batch size; the model above peaks at about 5 GiB.

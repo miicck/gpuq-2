@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
-from gpuq.loss import WindowedBandLoss
+from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
 
 BATCH_LOG = "batches.csv"
@@ -75,18 +75,27 @@ def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
 @torch.no_grad()
 def evaluate(model, loader, loss_fn, device) -> dict:
     model.eval()
-    tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0}
-    n = 0
+    tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0, "band_mae": 0.0, "band_rmse": 0.0}
+    n = n_bm = 0
     for batch in loader:
         batch = to_device(batch, device)
-        out = loss_fn(model(batch), batch)
+        eps = model(batch)
+        out = loss_fn(eps, batch)
+        bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
         S = len(batch["ids"])
         tot["loss"] += out["loss"].item() * S
         tot["w1"] += float(out["w1"].sum())
         tot["w1_fermi"] += float(out["w1_fermi"].sum())
+        ok = torch.isfinite(bm["mae"])  # NaN where no band could be matched
+        tot["band_mae"] += float(bm["mae"][ok].sum())
+        tot["band_rmse"] += float(bm["rmse"][ok].sum())
         n += S
+        n_bm += int(ok.sum())
     model.train()
-    return {k: v / max(n, 1) for k, v in tot.items()}
+    res = {k: v / max(n, 1) for k, v in tot.items()}
+    for k in ("band_mae", "band_rmse"):
+        res[k] = tot[k] / max(n_bm, 1)
+    return res
 
 
 def main():
@@ -139,6 +148,18 @@ def main():
     p.add_argument("--e-hi", type=float, default=4.0)
     p.add_argument("--fermi-weight", type=float, default=4.0)
     p.add_argument(
+        "--loss",
+        choices=["w1", "band"],
+        default="w1",
+        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
+    )
+    p.add_argument(
+        "--huber-delta",
+        type=float,
+        default=1.0,
+        help="--loss band: error (eV) above which the per-band loss grows linearly",
+    )
+    p.add_argument(
         "--overlap-penalty",
         type=float,
         default=10.0,
@@ -177,7 +198,12 @@ def main():
     val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
     print(f"Batches/epoch: {len(train_dl)} (~{len(train_ds) / len(train_dl):.1f} structures each)")
 
-    loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
+    if a.loss == "band":
+        loss_fn = BandMatchedLoss(
+            a.e_lo, a.e_hi, fermi_weight=a.fermi_weight, huber_delta=a.huber_delta
+        ).to(device)
+    else:
+        loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     total = int(a.epochs * len(train_dl))
     step, best = 0, float("inf")
@@ -226,6 +252,8 @@ def main():
             "val_w1",
             "val_w1_fermi",
             "train_sps",
+            "val_band_mae",
+            "val_band_rmse",
         ]
     )
 
@@ -305,7 +333,8 @@ def main():
                     final_val_time = 1.2 * (time.time() - t_val) * len(val_ds) / len(val_sub)
                 print(
                     f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
-                    f"w1(E_F+-1eV) {v['w1_fermi']:.4f}",
+                    f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
+                    f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV",
                     flush=True,
                 )
                 log.writerow(
@@ -320,6 +349,8 @@ def main():
                         f"{v['w1']:.5f}",
                         f"{v['w1_fermi']:.5f}",
                         f"{csv_structs / max(csv_time, 1e-9):.1f}",
+                        f"{v['band_mae']:.5f}",
+                        f"{v['band_rmse']:.5f}",
                     ]
                 )
                 log_file.flush()
