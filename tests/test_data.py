@@ -32,7 +32,7 @@ def test_canonical_mask_picks_one_of_each_bond_direction():
         assert (b, a, tuple(-np.array(m))) not in chosen
 
 
-def test_process_row_converts_units_and_windows_bands():
+def test_process_row_converts_units_and_keeps_every_band():
     a = 3.0
     # 3 bands at 2 k-points, Rydberg; E_F = 0.5 Ry
     eig = np.array([[-1.0, 0.45, 0.6], [-0.9, 0.5, 0.65]])
@@ -47,11 +47,11 @@ def test_process_row_converts_units_and_windows_bands():
         "atomic numbers": [11],
         "atom fractional coordinates": [[0, 0, 0]],
     }
-    rec = process_row(row, e_lo=-8.0, e_hi=4.0)
-    # band 0 is ~-20 eV: dropped; bands 1,2 kept
-    assert rec["nb"] == 2
-    got = np.array(rec["eig"]).reshape(2, 2)
-    assert np.allclose(got, (eig[:, 1:] - 0.5) * RYDBERG_EV, atol=1e-4)
+    rec = process_row(row, e_hi=4.0)
+    # band 0 is ~-20 eV, far below any fitting window: kept all the same
+    assert rec["nb"] == 3
+    got = np.array(rec["eig"]).reshape(2, 3)
+    assert np.allclose(got, (eig - 0.5) * RYDBERG_EV, atol=1e-4)
     assert np.allclose(np.array(rec["kfrac"]).reshape(2, 3), [[0, 0, 0], [0.25, 0, 0]])
     assert np.allclose(rec["kw"], [0.25, 0.75])
     # top band minimum is 0.1 Ry = 1.36 eV above E_F, so window is cut below that

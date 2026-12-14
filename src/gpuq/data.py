@@ -3,7 +3,8 @@ Training data: DFT band energies on the (irreducible) k-points of each structure
 
 `prepare_dataset` streams the epcdata xml auxiliary dataset (via load_aux_dataset_lazy's file),
 joins it with structures from the primary dataset, converts to eV relative to the DFT Fermi level,
-keeps only the bands that touch the fitting window, and writes a compact parquet.
+keeps every computed band (the band matcher needs partners outside the fitting window too),
+and writes a compact parquet.
 `BandDataset` + `collate` turn that into GPU-ready batches (with periodic neighbour lists).
 """
 
@@ -44,7 +45,7 @@ def split_of(id_: str, val_frac: float = 0.05, test_frac: float = 0.05) -> str:
     return "train"
 
 
-def process_row(row: dict, e_lo: float, e_hi: float, margin: float = 1.0) -> dict | None:
+def process_row(row: dict, e_hi: float) -> dict | None:
     """Convert one joined xml+structure row to a training record (None if unusable)."""
     A = np.asarray(row["lattice"], dtype=np.float64)
     B = np.asarray(row["xml reciprocal lattice"], dtype=np.float64)
@@ -60,11 +61,6 @@ def process_row(row: dict, e_lo: float, e_hi: float, margin: float = 1.0) -> dic
     e_max = min(e_hi, float(eig[:, -1].min()) - 0.25)
     if e_max < 0.5:
         return None
-    # Bands are sorted, so this selects a contiguous range
-    keep = (eig.max(axis=0) >= e_lo - margin) & (eig.min(axis=0) <= e_hi + margin)
-    if not keep.any():
-        return None
-    eig = eig[:, keep]
     w = np.asarray(row["xml k point weights"], dtype=np.float64)
     z = np.asarray(row["atomic numbers"], dtype=np.int16)
     frac = np.asarray(row["atom fractional coordinates"], dtype=np.float64)
@@ -86,7 +82,6 @@ def process_row(row: dict, e_lo: float, e_hi: float, margin: float = 1.0) -> dic
 
 def prepare_dataset(
     out_path: str,
-    e_lo: float = -8.0,
     e_hi: float = 4.0,
     max_atoms: int = 64,
     limit: int | None = None,
@@ -138,7 +133,7 @@ def prepare_dataset(
             for row in batch.to_pylist():
                 if row["id"] not in keep_ids:
                     continue
-                rec = process_row({**row, **structures[row["id"]]}, e_lo, e_hi)
+                rec = process_row({**row, **structures[row["id"]]}, e_hi)
                 if rec is None:
                     n_bad += 1
                 else:
