@@ -75,6 +75,12 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     assert log[0].startswith("step,") and len(log) >= 2
     rows = list(csv.DictReader(log))
     assert all(float(r["train_sps"]) > 0 for r in rows)
+    batches = list(csv.DictReader((out / "batches.csv").read_text().splitlines()))
+    train_rows = [r for r in batches if r["is_training"] == "1"]
+    val_rows = [r for r in batches if r["is_training"] == "0"]
+    assert len(val_rows) == len(rows)  # one per validation pass, as in log.csv
+    assert len(train_rows) == int(rows[-1]["step"])  # one per optimizer step
+    assert all(int(r["structures"]) > 0 and float(r["w1"]) >= 0 for r in batches)
     assert (out / "best.pt").exists() and (out / "last.pt").exists()
 
     monkeypatch.setattr(

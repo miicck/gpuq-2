@@ -13,6 +13,9 @@ from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
 from gpuq.loss import WindowedBandLoss
 from gpuq.model import ModelConfig, TightBindingModel
 
+BATCH_LOG = "batches.csv"
+BATCH_LOG_COLUMNS = ("structures", "is_training", "loss", "w1", "w1_fermi", "lr", "time")
+
 
 def parse_deadline(text: str, now: datetime | None = None) -> datetime:
     """
@@ -195,6 +198,19 @@ def main():
         lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * progress())),
     )
 
+    # Per-batch log for live plotting (gpuq-plot-training): one line per training step, and
+    # one per validation pass (is_training=0, structures = size of the validation set).
+    # Line-buffered, so readers only ever see whole lines.
+    batch_log = open(os.path.join(a.out, BATCH_LOG), "w", buffering=1)
+    batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
+
+    def log_batch(n_structures, is_training, out, lr):
+        loss, w1, w1f = (float(out[k].detach().mean()) for k in ("loss", "w1", "w1_fermi"))
+        batch_log.write(
+            f"{n_structures},{int(is_training)},{loss:.6g},{w1:.6g},{w1f:.6g},{lr:.4g},"
+            f"{time.time() - t0:.2f}\n"
+        )
+
     log_path = os.path.join(a.out, "log.csv")
     log_file = open(log_path, "w", newline="")
     log = csv.writer(log_file, lineterminator="\n")
@@ -261,6 +277,7 @@ def main():
             run_w1 += float(out["w1"].mean())
             run_n += 1
             win_structs += len(batch["n_atoms"])
+            log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
             finished = progress() >= 1
 
             if step % 100 == 0 or step % a.eval_every == 0 or finished:
@@ -282,6 +299,8 @@ def main():
             if step % a.eval_every == 0 or finished:
                 t_val = time.time()
                 v = evaluate(model, val_dl if finished else val_sub_dl, loss_fn, device)
+                n_val = len(val_ds) if finished else len(val_sub)
+                log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
                 if not finished:  # budget the full validation (+20%) before the deadline
                     final_val_time = 1.2 * (time.time() - t_val) * len(val_ds) / len(val_sub)
                 print(
@@ -314,6 +333,7 @@ def main():
                     save("best.pt", {"val": v})
             if finished:
                 break
+    batch_log.close()
     print(f"Done: best val loss {best:.4f}; checkpoints in {a.out}")
 
 
