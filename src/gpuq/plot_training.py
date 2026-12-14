@@ -152,7 +152,6 @@ class Window:
         self.plot.setLabel("bottom", "training structures seen")
         self.plot.addLegend()
         layout.addWidget(self.plot)
-        self.train_raw = self.plot.plot(pen=pg.mkPen((200, 200, 200, 90)))
         self.train = self.plot.plot(pen=pg.mkPen((214, 39, 40), width=2), name="training")
         self.val = self.plot.plot(
             pen=pg.mkPen((31, 119, 180), width=2),
@@ -161,12 +160,15 @@ class Window:
             symbolBrush=(31, 119, 180),
             name="validation",
         )
-        for c in (self.metric, self.window, self.statistic):
+        # Without autoscale the view is left where it is (zoom/pan survive refreshes), except
+        # that a new metric or y scale is fitted once, as the old view no longer applies.
+        self.metric.currentIndexChanged.connect(self._refit)
+        self.log_y.stateChanged.connect(self._refit)
+        for c in (self.window, self.statistic):
             c.currentIndexChanged.connect(self.render)
         for c in (self.last_n, self.percentile):
             c.editingFinished.connect(self.render)
-        for c in (self.autoscale, self.log_y):
-            c.stateChanged.connect(self.render)
+        self.autoscale.stateChanged.connect(self._autoscale_toggled)
         self.widget.resize(1200, 650)
 
     def render(self, *_):
@@ -181,9 +183,10 @@ class Window:
             x, y, xv, yv = x[keep], y[keep], xv[keep_v], yv[keep_v]
         ys = rolling(y, int(self.window.currentText()), self.statistic.currentText())
         ok, okv = np.isfinite(y), np.isfinite(yv)
-        self.train_raw.setData(x[ok], y[ok])
         self.train.setData(x[ok], ys[ok])
         self.val.setData(xv[okv], yv[okv])
+        if not self.autoscale.isChecked():
+            return
         self.plot.enableAutoRange(x=True)
         lo_hi = self._y_range(np.concatenate([ys[ok], yv[okv]]))
         if lo_hi is None:
@@ -191,9 +194,17 @@ class Window:
         else:
             self.plot.setYRange(*lo_hi, padding=0)
 
-    def _y_range(self, y: np.ndarray):
+    def _autoscale_toggled(self, *_):
         if not self.autoscale.isChecked():
-            return None
+            self.plot.disableAutoRange()  # keep the current view
+        self.render()
+
+    def _refit(self, *_):
+        self.render()
+        if not self.autoscale.isChecked():
+            self.plot.autoRange()  # one-off fit; refreshes then leave it alone
+
+    def _y_range(self, y: np.ndarray):
         try:
             q = float(self.percentile.text())
         except ValueError:

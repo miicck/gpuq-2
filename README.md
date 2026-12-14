@@ -58,8 +58,9 @@ uv run gpuq-plot-training runs/my-run
   re-reading it every `--refresh` seconds (default 10). The x-axis is training structures seen.
   Controls pick the metric (W1, W1 near E_F, band-matched MAE and RMSE, loss, learning rate,
   throughput), a rolling mean or median, the last N structures, a percentile y-autoscale and a
-  log y-axis. Training batches
-  are drawn raw (grey) and smoothed (red), with validation passes as blue points.
+  log y-axis. Training batches are drawn smoothed (red), with validation passes as blue points.
+  With autoscale off, refreshes keep the current zoom and pan (a new metric or y scale is
+  fitted once).
   `--save plot.png` renders once to an image without a display.
 - **Evaluation:** `gpuq-eval` writes `metrics.json`, `per_structure.npz` and band plots to
   `<checkpoint dir>/eval/`. On the band path, DFT eigenvalues are shown wherever a DFT k-point,

@@ -81,3 +81,32 @@ def test_reader_reads_band_columns_and_fills_nan_for_old_logs(tmp_path):
     r = BatchLogReader(str(old))
     assert r.read()
     assert np.isnan(r.curve(True, "band_mae")[1]).all()
+
+
+def test_view_is_kept_on_refresh_without_autoscale(tmp_path, monkeypatch):
+    pytest.importorskip("pyqtgraph")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from gpuq.plot_training import Window
+
+    path = tmp_path / "batches.csv"
+    rows = [f"8,1,{2 - i / 100},{1 - i / 200},2.5,1e-4,{i}" for i in range(100)]
+    path.write_text(HEADER + "\n".join(rows) + "\n")
+    reader = BatchLogReader(str(path))
+    reader.read()
+    win = Window(reader, "test")
+    win.widget.show()  # pyqtgraph only auto-ranges a visible view
+    win.render()
+    win.autoscale.setChecked(False)
+    win.plot.setXRange(100, 200, padding=0)
+    win.plot.setYRange(0.3, 0.4, padding=0)
+    with open(path, "a") as f:  # more data arrives, the plot refreshes
+        f.write("\n".join(f"8,1,1.0,{5 + i},2.5,1e-4,{100 + i}" for i in range(50)) + "\n")
+    reader.read()
+    win.render()
+    win.app.processEvents()
+    (x0, x1), (y0, y1) = win.plot.viewRange()
+    assert np.allclose([x0, x1, y0, y1], [100, 200, 0.3, 0.4])
+    win.autoscale.setChecked(True)  # autoscale back on: the view follows the data again
+    win.app.processEvents()  # pyqtgraph applies auto-ranging lazily
+    (x0, x1), (y0, y1) = win.plot.viewRange()
+    assert y0 <= 0 and y1 > 5 and x1 > 1000
