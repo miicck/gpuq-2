@@ -136,3 +136,38 @@ def test_gradient_descent_recovers_bands_starting_outside_the_window():
         loss(torch.sort(x, -1).values, batch)["loss"].backward()
         opt.step()
     assert loss(torch.sort(x, -1).values, batch)["w1"].max() < 0.1
+
+
+def test_band_matched_error_finds_the_offset_and_ignores_padding():
+    from gpuq.loss import band_matched_error
+
+    eig, batch = make_batch(S=1, K=3, B=6)
+    deep = torch.full((1, 3, 2), -20.0)  # TB-only bands below (e.g. semicore DFT doesn't store)
+    pad = torch.full((1, 3, 2), 100.0)  # TB padding orbitals
+    tb = torch.cat([deep, eig + 0.1, pad], -1)
+    out = band_matched_error(tb, batch)
+    assert out["offset"][0] == 2
+    assert abs(out["mae"][0] - 0.1) < 1e-6 and abs(out["rmse"][0] - 0.1) < 1e-6
+
+
+def test_band_matched_error_charges_a_band_in_the_gap_its_full_displacement():
+    from gpuq.loss import band_matched_error
+
+    eig, batch = make_batch(S=1, K=2, B=4)
+    tb = eig.clone()
+    tb[..., 3] = eig[..., 3] - 2.0  # top band pulled 2 eV down (stays sorted only if gap > 2)
+    tb = tb.sort(-1).values
+    out = band_matched_error(tb, batch)
+    assert out["offset"][0] == 0
+    assert out["mae"][0] > 0.3  # 2 eV over 4 bands, at least, for the displaced band
+
+
+def test_band_matched_error_k_weights_and_dft_padding():
+    from gpuq.loss import band_matched_error
+
+    eig = torch.tensor([[[-1.0, 1.0, 1e3], [-1.0, 1.0, 1e3]]])
+    tb = torch.tensor([[[-1.0, 1.0, 5.0], [-1.0, 2.0, 5.0]]])
+    batch = {"eig": eig, "kw": torch.tensor([[0.75, 0.25]])}
+    out = band_matched_error(tb, batch)
+    assert out["offset"][0] == 0
+    assert abs(out["mae"][0] - 0.25 * 1.0 / 2) < 1e-6  # only k=1 band 2 is off, by 1 eV

@@ -114,3 +114,46 @@ class WindowedBandLoss(torch.nn.Module):
         near = (self.grid.abs() <= 1.0).float()
         w1_fermi = (kw * (err * near).sum(-1)).sum(-1) / kw.sum(-1).clamp(min=1e-6)
         return {"loss": loss, "w1": w1, "w1_fermi": w1_fermi, "pull": pull.detach()}
+
+
+@torch.no_grad()
+def band_matched_error(
+    eps_tb: torch.Tensor, batch: dict, tb_pad: float = 99.0, dft_pad: float = 500.0
+) -> dict:
+    """
+    Band error with bands matched by index, as in gpuq's BandMatcher.
+
+    Both sides have a fixed number of bands at every k-point, so TB band i + o is compared with
+    DFT band i at every k, with one index offset o per structure: the offset with the smallest
+    k-weighted mean squared error. It absorbs bands one side has and the other lacks (semicore,
+    spare TB bands). The DFT bands are the stored ones, which are selected as whole bands (any
+    part near the window), so every k-point compares the same set of bands and nothing crosses a
+    window edge. If TB has fewer bands than DFT, the best overlap of min(n_tb, n_dft) bands is used.
+
+    eps_tb (S, K, B_tb) sorted TB eigenvalues; batch padding (DFT eig >= dft_pad, TB eps >= tb_pad,
+    kw = 0) is ignored. Returns per-structure "mae" and "rmse" (eV) and the chosen "offset".
+    """
+    S = eps_tb.shape[0]
+    mae, rmse, offset = (torch.full((S,), float("nan")) for _ in range(3))
+    for s in range(S):
+        kw = batch["kw"][s]
+        k = kw > 0
+        w = (kw[k] / kw[k].sum()).double()
+        d = batch["eig"][s][k].double()
+        t = eps_tb[s][k].double()
+        d = d[:, (d < dft_pad).all(0)]
+        t = t[:, (t < tb_pad).all(0)]
+        nd, nt = d.shape[1], t.shape[1]
+        n = min(nd, nt)
+        if n == 0:
+            continue
+        best = None
+        for o in range(min(0, nt - nd), max(0, nt - nd) + 1):
+            dd = d[:, max(0, -o) : max(0, -o) + n]
+            tt = t[:, max(0, o) : max(0, o) + n]
+            diff = tt - dd
+            mse = float((w[:, None] * diff**2).sum() / n)
+            if best is None or mse < best[0]:
+                best = (mse, float((w[:, None] * diff.abs()).sum() / n), o)
+        rmse[s], mae[s], offset[s] = best[0] ** 0.5, best[1], best[2]
+    return {"mae": mae, "rmse": rmse, "offset": offset}
