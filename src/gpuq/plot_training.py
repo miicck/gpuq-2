@@ -11,6 +11,8 @@ from gpuq.train import BATCH_LOG
 METRICS = {
     "w1": "W1 (eV/state)",
     "w1_fermi": "|ΔN| integral, E_F ± 1 eV",
+    "band_mae": "band-matched MAE (eV)",
+    "band_rmse": "band-matched RMSE (eV)",
     "loss": "training loss",
     "lr": "learning rate",
     "sps": "throughput (structures/s)",
@@ -77,8 +79,9 @@ class BatchLogReader:
                 d["sps"].append(np.nan)
                 self._last_time = t  # don't count validation time against throughput
             d["x"].append(self._seen)
-            for m in ("loss", "w1", "w1_fermi", "lr"):
-                d[m].append(col[m][r])
+            for m in METRICS:
+                if m != "sps":  # logs from before a column existed: NaN
+                    d[m].append(col[m][r] if m in col else np.nan)
         return True
 
     def curve(self, training: bool, metric: str) -> tuple[np.ndarray, np.ndarray]:

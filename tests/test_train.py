@@ -83,6 +83,7 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     assert len(val_rows) == len(rows)  # one per validation pass, as in log.csv
     assert len(train_rows) == int(rows[-1]["step"])  # one per optimizer step
     assert all(int(r["structures"]) > 0 and float(r["w1"]) >= 0 for r in batches)
+    assert all(float(r["band_mae"]) >= 0 for r in batches)
     assert (out / "best.pt").exists() and (out / "last.pt").exists()
 
     monkeypatch.setattr(

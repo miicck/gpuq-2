@@ -64,3 +64,20 @@ def test_y_limits_start_at_zero_unless_log():
     lo, hi = y_limits(y, 100, log=True, padding=0)
     assert np.isclose(lo, np.log10(2.0)) and np.isclose(hi, 2.0)  # log axis can't show 0
     assert y_limits(np.array([]), 99, log=False) is None
+
+
+def test_reader_reads_band_columns_and_fills_nan_for_old_logs(tmp_path):
+    new = tmp_path / "new.csv"
+    new.write_text(
+        "structures,is_training,loss,w1,w1_fermi,band_mae,band_rmse,lr,time\n"
+        "10,1,2.0,1.0,3.0,0.5,0.7,1e-4,1.0\n"
+    )
+    r = BatchLogReader(str(new))
+    assert r.read()
+    assert r.curve(True, "band_mae")[1].tolist() == [0.5]
+    assert r.curve(True, "band_rmse")[1].tolist() == [0.7]
+    old = tmp_path / "old.csv"
+    old.write_text(HEADER + "10,1,2.0,1.0,3.0,1e-4,1.0\n")
+    r = BatchLogReader(str(old))
+    assert r.read()
+    assert np.isnan(r.curve(True, "band_mae")[1]).all()

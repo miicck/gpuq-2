@@ -54,7 +54,8 @@ uv run gpuq-plot-training runs/my-run
   `setsid nohup <command> > runs/my-run.out 2>&1 < /dev/null &`.
 - **Live plotting:** `gpuq-plot-training` reads the run's per-batch log, `batches.csv`,
   re-reading it every `--refresh` seconds (default 10). The x-axis is training structures seen.
-  Controls pick the metric (W1, W1 near E_F, loss, learning rate, throughput), a rolling mean or
+  Controls pick the metric (W1, W1 near E_F, band-matched MAE and RMSE, loss, learning rate,
+  throughput), a rolling mean or
   median, the last N structures, a percentile y-autoscale and a log y-axis. Training batches
   are drawn raw (grey) and smoothed (red), with validation passes as blue points.
   `--save plot.png` renders once to an image without a display.

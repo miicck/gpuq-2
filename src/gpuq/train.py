@@ -14,7 +14,17 @@ from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
 
 BATCH_LOG = "batches.csv"
-BATCH_LOG_COLUMNS = ("structures", "is_training", "loss", "w1", "w1_fermi", "lr", "time")
+BATCH_LOG_COLUMNS = (
+    "structures",
+    "is_training",
+    "loss",
+    "w1",
+    "w1_fermi",
+    "band_mae",
+    "band_rmse",
+    "lr",
+    "time",
+)
 
 
 def parse_deadline(text: str, now: datetime | None = None) -> datetime:
@@ -231,10 +241,11 @@ def main():
     batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
 
     def log_batch(n_structures, is_training, out, lr):
-        loss, w1, w1f = (float(out[k].detach().mean()) for k in ("loss", "w1", "w1_fermi"))
+        vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
         batch_log.write(
-            f"{n_structures},{int(is_training)},{loss:.6g},{w1:.6g},{w1f:.6g},{lr:.4g},"
-            f"{time.time() - t0:.2f}\n"
+            f"{n_structures},{int(is_training)},"
+            + ",".join(f"{v:.6g}" for v in vals)
+            + f",{lr:.4g},{time.time() - t0:.2f}\n"
         )
 
     log_path = os.path.join(a.out, "log.csv")
@@ -305,6 +316,8 @@ def main():
             run_w1 += float(out["w1"].mean())
             run_n += 1
             win_structs += len(batch["n_atoms"])
+            bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
+            out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
             log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
             finished = progress() >= 1
 
