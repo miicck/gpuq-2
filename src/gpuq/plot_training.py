@@ -17,6 +17,20 @@ METRICS = {
 }
 
 
+def y_limits(y: np.ndarray, percentile: float, log: bool, padding: float = 0.05):
+    """Autoscale y limits: from 0 (or the lowest value on a log axis, where 0 can't be
+    shown) up to a percentile, padded above only. None means autorange everything."""
+    if log:
+        y = np.log10(y[y > 0])
+    if len(y) == 0:
+        return None
+    hi = float(np.percentile(y, percentile))
+    lo = float(np.min(y)) if log else min(0.0, float(np.min(y)))
+    if hi <= lo:
+        return None
+    return lo, hi + padding * (hi - lo)
+
+
 class BatchLogReader:
     """
     Incremental reader of a batches.csv written by gpuq-train.
@@ -172,22 +186,16 @@ class Window:
         if lo_hi is None:
             self.plot.enableAutoRange(y=True)
         else:
-            self.plot.setYRange(*lo_hi, padding=0.05)
+            self.plot.setYRange(*lo_hi, padding=0)
 
     def _y_range(self, y: np.ndarray):
-        """Y limits from the lowest value to a percentile, or None to autorange everything."""
-        if not self.autoscale.isChecked() or len(y) == 0:
+        if not self.autoscale.isChecked():
             return None
         try:
             q = float(self.percentile.text())
         except ValueError:
             q = 99.0
-        if self.log_y.isChecked():
-            y = np.log10(y[y > 0])
-            if len(y) == 0:
-                return None
-        lo, hi = float(np.min(y)), float(np.percentile(y, q))
-        return (lo, hi) if hi > lo else None
+        return y_limits(y, q, self.log_y.isChecked())
 
     def save(self, filename: str):
         from pyqtgraph.exporters import ImageExporter

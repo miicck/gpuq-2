@@ -53,3 +53,14 @@ def test_save_renders_an_image_offscreen(tmp_path):
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr
     assert out.exists() and out.stat().st_size > 1000
+
+
+def test_y_limits_start_at_zero_unless_log():
+    from gpuq.plot_training import y_limits
+
+    y = np.array([2.0, 3.0, 4.0, 100.0])
+    lo, hi = y_limits(y, 50, log=False, padding=0)
+    assert lo == 0.0 and hi == 3.5
+    lo, hi = y_limits(y, 100, log=True, padding=0)
+    assert np.isclose(lo, np.log10(2.0)) and np.isclose(hi, 2.0)  # log axis can't show 0
+    assert y_limits(np.array([]), 99, log=False) is None
