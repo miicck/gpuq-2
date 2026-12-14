@@ -26,6 +26,43 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
     return np.array(ids), np.array(w1), np.array(w1f)
 
 
+def dft_on_path(
+    path_k: np.ndarray,
+    dft_k: np.ndarray,
+    dft_eig: np.ndarray,
+    lattice: np.ndarray,
+    frac: np.ndarray,
+    z: np.ndarray,
+    tol: float = 0.01,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    DFT eigenvalues at the band-path points that coincide with a DFT k-point.
+
+    The DFT k-points are an irreducible set, so each is expanded to its star (the crystal's
+    point-group rotations, plus time reversal) and periodic images are included. A path point
+    takes the eigenvalues of the nearest star point within `tol` (fractional coordinates,
+    Euclidean), as in gpuq's band plots.
+
+    Returns (indices of the matched path points, their DFT eigenvalues (n_matched, n_bands)).
+    """
+    import spglib
+    from scipy.spatial import cKDTree
+
+    spglib.error.OLD_ERROR_HANDLING = False  # raise instead of returning None
+    try:
+        rots = spglib.get_symmetry((lattice, frac, z), symprec=1e-3)["rotations"]
+    except spglib.error.SpglibError:
+        rots = np.eye(3, dtype=int)[None]  # no symmetry: still match the k-points themselves
+    # a real-space rotation R (fractional) maps a reciprocal fractional k to k @ R
+    star = np.einsum("kj,rji->rki", dft_k, rots)  # (R, K, 3)
+    star = np.concatenate([star, -star])  # time reversal
+    owner = np.tile(np.arange(len(dft_k)), len(star))
+    tree = cKDTree(np.mod(star.reshape(-1, 3), 1.0) % 1.0, boxsize=1.0)
+    dist, j = tree.query(np.mod(path_k, 1.0) % 1.0)
+    hit = np.where(dist < tol)[0]
+    return hit, dft_eig[owner[j[hit]]]
+
+
 @torch.no_grad()
 def plot_structure(model, sample, device, path, e_lo, e_hi):
     import matplotlib
