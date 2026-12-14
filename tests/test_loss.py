@@ -182,3 +182,40 @@ def test_band_matched_error_skips_dft_bands_wholly_outside_the_window():
     tb = torch.tensor([[[-2.0, 2.0, 10.0], [-1.0, 3.5, 10.0]]])  # no partner for -9.5 or 5.0
     out = band_matched_error(tb, batch, e_lo=-8.0)
     assert out["offset"][0] == 0 and out["mae"][0] < 1e-6
+
+
+def test_band_matched_loss_is_zero_for_exact_bands_and_reports_w1():
+    from gpuq.loss import BandMatchedLoss
+
+    eig, batch = make_batch(S=2, K=3, B=6)
+    tb = torch.cat([torch.full((2, 3, 1), -20.0), eig, torch.full((2, 3, 2), 100.0)], -1)
+    out = BandMatchedLoss()(tb, batch)
+    assert out["loss"] < 1e-10 and out["band_mae"].max() < 1e-6
+    assert out["w1"].shape == (2,) and out["w1"].max() < 1e-6
+
+
+def test_band_matched_loss_agrees_with_the_metric():
+    from gpuq.loss import BandMatchedLoss, band_matched_error
+
+    eig, batch = make_batch(S=2, K=3, B=6)
+    tb = eig + 0.3 * torch.randn(eig.shape, generator=torch.Generator().manual_seed(1))
+    tb = torch.cat([tb.sort(-1).values, torch.full((2, 3, 2), 100.0)], -1)
+    out = BandMatchedLoss()(tb, batch)
+    ref = band_matched_error(tb, batch)
+    assert torch.allclose(out["band_mae"].float(), ref["mae"], atol=1e-5)
+    assert torch.allclose(out["band_rmse"].float(), ref["rmse"], atol=1e-5)
+
+
+def test_band_matched_loss_gradient_descent_recovers_dft_bands():
+    from gpuq.loss import BandMatchedLoss
+
+    eig, batch = make_batch(S=1, K=2, B=5)
+    g = torch.Generator().manual_seed(2)
+    tb = (eig + 0.8 * torch.randn(eig.shape, generator=g)).sort(-1).values.requires_grad_()
+    loss_fn = BandMatchedLoss(fermi_weight=0.0)
+    opt = torch.optim.Adam([tb], lr=0.05)
+    for _ in range(400):
+        opt.zero_grad()
+        loss_fn(tb.sort(-1).values, batch)["loss"].backward()
+        opt.step()
+    assert loss_fn(tb.sort(-1).values, batch)["band_mae"][0] < 0.02
