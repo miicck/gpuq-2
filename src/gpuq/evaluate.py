@@ -8,22 +8,26 @@ import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
-from gpuq.loss import WindowedBandLoss
+from gpuq.loss import WindowedBandLoss, band_matched_error
 from gpuq.train import load_checkpoint, setup_device
 
 
 @torch.no_grad()
 def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
     model.eval()
-    ids, w1, w1f = [], [], []
+    ids, w1, w1f, mae, rmse = [], [], [], [], []
     loader = make_loader(ds, model.cfg.neighbors, shuffle=False, max_cost=max_cost, workers=workers)
     for batch in loader:
         batch = to_device(batch, device)
-        out = loss_fn(model(batch), batch)
+        eps = model(batch)
+        out = loss_fn(eps, batch)
+        bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
         ids += batch["ids"]
         w1 += out["w1"].tolist()
         w1f += out["w1_fermi"].tolist()
-    return np.array(ids), np.array(w1), np.array(w1f)
+        mae += bm["mae"].tolist()
+        rmse += bm["rmse"].tolist()
+    return np.array(ids), np.array(w1), np.array(w1f), np.array(mae), np.array(rmse)
 
 
 def dft_on_path(
@@ -159,7 +163,9 @@ def main():
         resample_k=False,
     )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
-    ids, w1, w1f = per_structure_metrics(model, ds, loss_fn, device, a.max_cost, a.workers)
+    ids, w1, w1f, mae, rmse = per_structure_metrics(
+        model, ds, loss_fn, device, a.max_cost, a.workers
+    )
     metrics = {
         "split": a.split,
         "n_structures": len(ids),
@@ -168,11 +174,19 @@ def main():
         "w1_p90_eV_per_state": float(np.quantile(w1, 0.9)),
         "w1_fermi_mean": float(w1f.mean()),
         "w1_fermi_median": float(np.median(w1f)),
+        # bands matched by index (one offset per structure), k-weighted, eV
+        "band_mae_mean_eV": float(np.nanmean(mae)),
+        "band_mae_median_eV": float(np.nanmedian(mae)),
+        "band_rmse_mean_eV": float(np.nanmean(rmse)),
+        "band_rmse_p90_eV": float(np.nanquantile(rmse, 0.9)),
     }
     print(json.dumps(metrics, indent=2))
     with open(os.path.join(out, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
-    np.savez(os.path.join(out, "per_structure.npz"), ids=ids, w1=w1, w1_fermi=w1f)
+    np.savez(
+        os.path.join(out, "per_structure.npz"),
+        ids=ids, w1=w1, w1_fermi=w1f, band_mae=mae, band_rmse=rmse,
+    )
 
     # Plot structures spread across the error distribution (best -> worst)
     order = np.argsort(w1)

@@ -118,7 +118,11 @@ class WindowedBandLoss(torch.nn.Module):
 
 @torch.no_grad()
 def band_matched_error(
-    eps_tb: torch.Tensor, batch: dict, tb_pad: float = 99.0, dft_pad: float = 500.0
+    eps_tb: torch.Tensor,
+    batch: dict,
+    e_lo: float = -8.0,
+    tb_pad: float = 50.0,
+    dft_pad: float = 500.0,
 ) -> dict:
     """
     Band error with bands matched by index, as in gpuq's BandMatcher.
@@ -126,9 +130,10 @@ def band_matched_error(
     Both sides have a fixed number of bands at every k-point, so TB band i + o is compared with
     DFT band i at every k, with one index offset o per structure: the offset with the smallest
     k-weighted mean squared error. It absorbs bands one side has and the other lacks (semicore,
-    spare TB bands). The DFT bands are the stored ones, which are selected as whole bands (any
-    part near the window), so every k-point compares the same set of bands and nothing crosses a
-    window edge. If TB has fewer bands than DFT, the best overlap of min(n_tb, n_dft) bands is used.
+    spare TB bands). DFT bands are selected whole: a band is compared at every k-point if any part
+    of it lies in the window (e_lo, e_max], so the set of bands is the same at every k and nothing
+    crosses a window edge. If TB has fewer bands than DFT, the best overlap of min(n_tb, n_dft)
+    bands is used.
 
     eps_tb (S, K, B_tb) sorted TB eigenvalues; batch padding (DFT eig >= dft_pad, TB eps >= tb_pad,
     kw = 0) is ignored. Returns per-structure "mae" and "rmse" (eV) and the chosen "offset".
@@ -142,6 +147,7 @@ def band_matched_error(
         d = batch["eig"][s][k].double()
         t = eps_tb[s][k].double()
         d = d[:, (d < dft_pad).all(0)]
+        d = d[:, (d.max(0).values > e_lo) & (d.min(0).values <= float(batch["e_max"][s]))]
         t = t[:, (t < tb_pad).all(0)]
         nd, nt = d.shape[1], t.shape[1]
         n = min(nd, nt)

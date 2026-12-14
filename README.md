@@ -65,7 +65,15 @@ Every command takes `--help`.
 W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (default
 −8 to +4 eV about the Fermi level), where N(E) counts states below E. It is averaged over
 k-points and normalised by the number of states in the window. It needs no matching of
-predicted bands to DFT bands.
+predicted bands to DFT bands. Its weakness: a band that sits just inside the window on one side
+and just outside on the other changes the state count for the rest of the window, so a small
+shift at an edge can cost as much as a band misplaced by several eV.
+
+`gpuq-eval` also reports a band-matched error (`band_mae_*`, `band_rmse_*`, in eV), as in gpuq:
+TB band i + o is compared with DFT band i at every k-point, with one index offset o per
+structure (the one with the lowest k-weighted squared error; it absorbs semicore or spare TB
+bands). DFT bands are chosen whole: a band counts if any part of it lies in the window, so every
+k-point compares the same bands and nothing crosses a window edge.
 
 ## Tests
 

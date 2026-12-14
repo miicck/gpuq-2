@@ -167,7 +167,18 @@ def test_band_matched_error_k_weights_and_dft_padding():
 
     eig = torch.tensor([[[-1.0, 1.0, 1e3], [-1.0, 1.0, 1e3]]])
     tb = torch.tensor([[[-1.0, 1.0, 5.0], [-1.0, 2.0, 5.0]]])
-    batch = {"eig": eig, "kw": torch.tensor([[0.75, 0.25]])}
+    batch = {"eig": eig, "kw": torch.tensor([[0.75, 0.25]]), "e_max": torch.tensor([4.0])}
     out = band_matched_error(tb, batch)
     assert out["offset"][0] == 0
     assert abs(out["mae"][0] - 0.25 * 1.0 / 2) < 1e-6  # only k=1 band 2 is off, by 1 eV
+
+
+def test_band_matched_error_skips_dft_bands_wholly_outside_the_window():
+    from gpuq.loss import band_matched_error
+
+    # DFT: a band below e_lo, two in the window (one poking above e_max), one wholly above e_max
+    eig = torch.tensor([[[-9.5, -2.0, 2.0, 5.0], [-9.0, -1.0, 3.5, 6.0]]])
+    batch = {"eig": eig, "kw": torch.tensor([[0.5, 0.5]]), "e_max": torch.tensor([3.0])}
+    tb = torch.tensor([[[-2.0, 2.0, 10.0], [-1.0, 3.5, 10.0]]])  # no partner for -9.5 or 5.0
+    out = band_matched_error(tb, batch, e_lo=-8.0)
+    assert out["offset"][0] == 0 and out["mae"][0] < 1e-6
