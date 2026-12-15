@@ -46,3 +46,32 @@ def test_element_basis_auto_and_overrides():
 
     with pytest.raises(ValueError):
         ElementBasis("auto,Xx:sp").padded
+
+
+def test_valence_electrons_follow_the_basis():
+    from ase.data import atomic_numbers as Z
+    from gpuq.orbitals import ElementBasis, valence_electrons
+
+    auto = ElementBasis("auto")
+    want = {"H": 1, "O": 6, "Mg": 2, "Si": 4, "K": 1, "Fe": 8, "Zn": 12, "Rh": 9, "Ga": 3,
+            "Pb": 4, "Ba": 2, "La": 3, "Hf": 4, "Hg": 12, "Th": 4}
+    for sym, n in want.items():
+        assert valence_electrons(Z[sym], auto.shells_for(Z[sym])) == n, sym
+    # the full d10 of p-block elements counts once the basis has a d shell for it
+    assert valence_electrons(Z["Ga"], "spd") == 13
+    assert valence_electrons(Z["Zn"], "sp") == 2
+    # ambiguous or impossible: f-block, Lu, transition metals without d, more than the shells hold
+    for sym, shells in [("Ce", "spd"), ("Gd", "spd"), ("Lu", "spd"), ("U", "spd"), ("Fe", "sp"), ("C", "s")]:
+        assert valence_electrons(Z[sym], shells) is None, sym
+    table = auto.valence_table(100)
+    assert table[Z["Rh"]] == 9 and table[Z["Gd"]] == -1 and table[0] == -1
+
+
+def test_mg2rhh6_semicore_is_eleven_bands():
+    # Mg2RhH6 (DFT: 41 electrons with Mg 2s2p and Rh 4p semicore): 22 semicore electrons
+    from ase.data import atomic_numbers as Z
+    from gpuq.orbitals import ElementBasis
+
+    table = ElementBasis("auto").valence_table(100)
+    n_tb = int(table[[Z["Mg"]] * 2 + [Z["Rh"]] + [Z["H"]] * 6].sum())
+    assert n_tb == 19 and (41 - n_tb) // 2 == 11
