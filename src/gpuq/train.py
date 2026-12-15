@@ -193,12 +193,20 @@ def main():
         default=10.0,
         help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
     )
-    p.add_argument("--resume", default=None, help="checkpoint to initialise from")
+    p.add_argument(
+        "--resume",
+        default=None,
+        help="checkpoint to initialise from (weights only: the optimiser and the warm-up + cosine "
+        "schedule start afresh, i.e. a warm restart)",
+    )
+    p.add_argument(
+        "--seed", type=int, default=0, help="seed for initialisation and the training batch order"
+    )
     for f, v in ModelConfig().to_dict().items():
         p.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
     a = p.parse_args()
 
-    torch.manual_seed(0)
+    torch.manual_seed(a.seed)
     device = setup_device(a.gpu_mem_fraction)
     os.makedirs(a.out, exist_ok=True)
 
@@ -217,7 +225,7 @@ def main():
     loader_args = dict(
         neighbors=cfg.neighbors, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
     )
-    train_dl = make_loader(train_ds, shuffle=True, **loader_args)
+    train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)
     # A random (not size-sorted) subset, so periodic validation represents the whole population
     val_sub = BandDataset(

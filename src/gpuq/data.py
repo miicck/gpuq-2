@@ -466,9 +466,11 @@ def make_loader(
     max_cost: float = 5e5,
     max_batch: int = 64,
     workers: int = 8,
+    seed: int = 0,
 ) -> torch.utils.data.DataLoader:
     sampler = SizeBucketBatchSampler(
-        ds.n_atoms, ds.n_k_used, ds.edge_estimate(neighbors), max_cost, max_batch, shuffle
+        ds.n_atoms, ds.n_k_used, ds.edge_estimate(neighbors), max_cost, max_batch, shuffle,
+        seed=seed,
     )
     return torch.utils.data.DataLoader(
         ds,
