@@ -4,6 +4,7 @@ import argparse
 import csv
 import math
 import os
+import shutil
 import time
 from datetime import datetime, timedelta
 
@@ -25,6 +26,48 @@ BATCH_LOG_COLUMNS = (
     "lr",
     "time",
 )
+LOG_COLUMNS = (
+    "step",
+    "epoch",
+    "time",
+    "lr",
+    "train_loss",
+    "train_w1",
+    "val_loss",
+    "val_w1",
+    "val_w1_fermi",
+    "train_sps",
+    "val_band_mae",
+    "val_band_rmse",
+)
+
+
+def previous_run(out: str) -> dict:
+    """
+    Where an earlier run in `out` stopped, for --append: its last log.csv step, epoch and time,
+    the later of that and batches.csv's last time, and its best val loss.
+    """
+    with open(os.path.join(out, "log.csv")) as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"--append: {out}/log.csv has no validation rows to continue from")
+    last = rows[-1]
+    t = float(last["time"])
+    with open(os.path.join(out, BATCH_LOG), "rb") as f:
+        f.seek(max(0, os.path.getsize(f.name) - 4096))
+        tail = [
+            ln
+            for ln in f.read().decode().splitlines()
+            if ln.count(",") == len(BATCH_LOG_COLUMNS) - 1
+        ]
+    if tail:
+        t = max(t, float(tail[-1].split(",")[-1]))
+    return {
+        "step": int(last["step"]),
+        "epoch": float(last["epoch"]),
+        "time": t,
+        "best": min(float(r["val_loss"]) for r in rows),
+    }
 
 
 def parse_deadline(text: str, now: datetime | None = None) -> datetime:
@@ -200,6 +243,13 @@ def main():
         "schedule start afresh, i.e. a warm restart)",
     )
     p.add_argument(
+        "--append",
+        action="store_true",
+        help="continue the run in --out: a warm restart from its last.pt (or --resume), with "
+        "log.csv and batches.csv appended to and step/epoch/time carried on, so the run's "
+        "history stays one continuous curve; best.pt is replaced only by a better val loss",
+    )
+    p.add_argument(
         "--seed", type=int, default=0, help="seed for initialisation and the training batch order"
     )
     for f, v in ModelConfig().to_dict().items():
@@ -209,6 +259,14 @@ def main():
     torch.manual_seed(a.seed)
     device = setup_device(a.gpu_mem_fraction)
     os.makedirs(a.out, exist_ok=True)
+    # --append: carry the earlier cycles' counters on (offsets added to everything logged)
+    step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
+    if a.append:
+        prev = previous_run(a.out)
+        step0, epoch0, time0, best0 = prev["step"], prev["epoch"], prev["time"], prev["best"]
+        a.resume = a.resume or os.path.join(a.out, "last.pt")
+        shutil.copy(a.resume, os.path.join(a.out, f"last_step{step0}.pt"))  # keep each cycle's end
+        print(f"Appending to {a.out} after step {step0} (epoch {epoch0:.3f}); from {a.resume}")
 
     cfg = ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
     if a.resume:
@@ -246,7 +304,7 @@ def main():
         loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     total = int(a.epochs * len(train_dl))
-    step, best = 0, float("inf")
+    step, best = 0, best0
     t0 = time.time()
     deadline = parse_deadline(a.until).timestamp() if a.until else None
     if deadline is not None:
@@ -267,36 +325,23 @@ def main():
     # Per-batch log for live plotting (gpuq-plot-training): one line per training step, and
     # one per validation pass (is_training=0, structures = size of the validation set).
     # Line-buffered, so readers only ever see whole lines.
-    batch_log = open(os.path.join(a.out, BATCH_LOG), "w", buffering=1)
-    batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
+    batch_log = open(os.path.join(a.out, BATCH_LOG), "a" if a.append else "w", buffering=1)
+    if not a.append:
+        batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
 
     def log_batch(n_structures, is_training, out, lr):
         vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
         batch_log.write(
             f"{n_structures},{int(is_training)},"
             + ",".join(f"{v:.6g}" for v in vals)
-            + f",{lr:.4g},{time.time() - t0:.2f}\n"
+            + f",{lr:.4g},{time0 + time.time() - t0:.2f}\n"
         )
 
     log_path = os.path.join(a.out, "log.csv")
-    log_file = open(log_path, "w", newline="")
+    log_file = open(log_path, "a" if a.append else "w", newline="")
     log = csv.writer(log_file, lineterminator="\n")
-    log.writerow(
-        [
-            "step",
-            "epoch",
-            "time",
-            "lr",
-            "train_loss",
-            "train_w1",
-            "val_loss",
-            "val_w1",
-            "val_w1_fermi",
-            "train_sps",
-            "val_band_mae",
-            "val_band_rmse",
-        ]
-    )
+    if not a.append:
+        log.writerow(LOG_COLUMNS)
 
     def save(name, extra=None):
         torch.save(
@@ -304,7 +349,7 @@ def main():
                 "model": model.state_dict(),
                 "model_config": cfg.to_dict(),
                 "args": vars(a),
-                "step": step,
+                "step": step0 + step,
                 **(extra or {}),
             },
             os.path.join(a.out, name),
@@ -372,7 +417,10 @@ def main():
             if step % a.eval_every == 0 or finished:
                 t_val = time.time()
                 v = evaluate(
-                    model, val_dl if finished else val_sub_dl, loss_fn, device,
+                    model,
+                    val_dl if finished else val_sub_dl,
+                    loss_fn,
+                    device,
                     count_offset=a.band_offset == "count",
                 )
                 n_val = len(val_ds) if finished else len(val_sub)
@@ -388,9 +436,9 @@ def main():
                 )
                 log.writerow(
                     [
-                        step,
-                        f"{step / len(train_dl):.3f}",
-                        f"{time.time() - t0:.0f}",
+                        step0 + step,
+                        f"{epoch0 + step / len(train_dl):.3f}",
+                        f"{time0 + time.time() - t0:.0f}",
                         f"{sched.get_last_lr()[0]:.3e}",
                         f"{run_loss / run_n:.5f}",
                         f"{run_w1 / run_n:.5f}",

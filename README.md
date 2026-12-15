@@ -48,6 +48,11 @@ uv run gpuq-plot-training runs/my-run
   validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
   `log.csv`), and `best.pt` is chosen by the training loss on validation.
 - **Quick test:** add `--limit 50000` to train on a random subset.
+- **Warm restarts:** `--append` continues the run in `--out` from its `last.pt` with a fresh
+  warm-up and cosine schedule, appending to its logs, so `gpuq-plot-training` shows every
+  cycle as one curve. Each cycle's final checkpoint is kept as `last_step<N>.pt`, and
+  `best.pt` is only replaced by a better validation loss. Vary `--seed` per cycle for a fresh
+  batch order.
 - **GPU memory:** capped at 35% of the GPU (`--gpu-mem-fraction`). `--max-cost` (default 5e5)
   limits batch size; the model above peaks at about 5 GiB.
 - **Outputs:** the run directory gets `best.pt`, `last.pt` and `log.csv`. The log includes

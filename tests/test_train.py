@@ -148,3 +148,63 @@ def test_parse_deadline():
     assert parse_deadline("23:30", now) == datetime(2026, 12, 13, 23, 30)
     assert parse_deadline("+90m", now) == datetime(2026, 12, 13, 23, 30)
     assert parse_deadline("2026-12-15T08:00", now) == datetime(2026, 12, 15, 8, 0)
+
+
+def test_append_continues_the_run_as_one_history(tmp_path, monkeypatch):
+    import torch
+
+    from gpuq import train
+
+    data = tmp_path / "bands.parquet"
+    write_tiny_dataset(data)
+    out = tmp_path / "run"
+    base = [
+        "gpuq-train",
+        "--data",
+        str(data),
+        "--out",
+        str(out),
+        "--epochs",
+        "2",
+        "--workers",
+        "0",
+        "--eval-every",
+        "2",
+        "--val-structures",
+        "2",
+        "--warmup",
+        "1",
+        "--hidden",
+        "16",
+        "--n-layers",
+        "1",
+        "--n-neighbors",
+        "6",
+        "--max-batch",
+        "2",
+    ]
+    monkeypatch.setattr(sys, "argv", base)
+    train.main()
+    first = list(csv.DictReader((out / "log.csv").read_text().splitlines()))
+    n_batches = len((out / "batches.csv").read_text().splitlines())
+    last_step = int(first[-1]["step"])
+
+    monkeypatch.setattr(sys, "argv", base + ["--append", "--seed", "1"])
+    train.main()
+    lines = (out / "log.csv").read_text().splitlines()
+    assert sum(ln.startswith("step,") for ln in lines) == 1  # one header: one continuous log
+    rows = list(csv.DictReader(lines))
+    steps = [int(r["step"]) for r in rows]
+    assert steps == sorted(steps) and len(set(steps)) == len(steps)
+    assert steps[-1] == 2 * last_step and float(rows[-1]["epoch"]) == 2 * float(first[-1]["epoch"])
+    times = [float(r["time"]) for r in rows]
+    assert times == sorted(times)
+    blines = (out / "batches.csv").read_text().splitlines()
+    assert len(blines) > n_batches and sum(ln.startswith("structures,") for ln in blines) == 1
+    btimes = [float(ln.split(",")[-1]) for ln in blines[1:]]
+    assert btimes == sorted(btimes)
+    # the first cycle's end is kept, and checkpoints carry the global step
+    assert (out / f"last_step{last_step}.pt").exists()
+    assert torch.load(out / "last.pt", weights_only=False)["step"] == 2 * last_step
+    best = min(float(r["val_loss"]) for r in rows)
+    assert abs(torch.load(out / "best.pt", weights_only=False)["val"]["loss"] - best) < 1e-4
