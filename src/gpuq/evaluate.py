@@ -19,6 +19,7 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
     loader = make_loader(ds, model.cfg.neighbors, shuffle=False, max_cost=max_cost, workers=workers)
     for batch in loader:
         batch = to_device(batch, device)
+        batch["n_valence"] = model.valence_electrons(batch)
         eps = model(batch)
         out = loss_fn(eps, batch)
         bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)

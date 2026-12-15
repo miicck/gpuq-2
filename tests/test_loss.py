@@ -244,3 +244,28 @@ def test_band_matched_loss_gradient_descent_recovers_dft_bands():
     from gpuq.loss import band_matched_error
 
     assert band_matched_error(tb.sort(-1).values, batch)["mae"][0] < 0.02
+
+
+def test_electron_count_fixes_the_offset_so_spare_tb_bands_cannot_park_on_semicore():
+    from gpuq.loss import BandMatchedLoss, band_matched_error
+
+    # DFT: one semicore band at -50 eV, then two valence bands. TB (no semicore in its basis)
+    # has three bands and parks the spare one at -49 eV, on the semicore band, where the taper
+    # makes the pair nearly free; its two valence bands sit 0.2 eV too low.
+    eig = torch.tensor([[[-50.0, -3.0, 1.0]]])
+    tb = torch.tensor([[[-49.0, -3.2, 0.8]]], requires_grad=True)
+    batch = {"eig": eig, "kw": torch.tensor([[1.0]]), "e_max": torch.tensor([3.0])}
+    searched = band_matched_error(tb, batch)
+    assert searched["offset"][0] == 0 and searched["counted"][0] == 0  # the parking pays off
+    # 6 DFT electrons (3 bands) against 4 the TB basis describes: one semicore band, offset -1
+    batch |= {"n_electrons": torch.tensor([6]), "n_valence": torch.tensor([4])}
+    counted = band_matched_error(tb, batch)
+    assert counted["offset"][0] == -1 and counted["counted"][0] == 1
+    # TB band 0 now pairs with the -3 eV valence band, and is pulled up towards it
+    out = BandMatchedLoss()(tb, batch)
+    out["loss"].backward()
+    assert tb.grad[0, 0, 0] < 0
+    # an unknown or odd count falls back to the search
+    for n_v in (-1, 5):
+        batch["n_valence"] = torch.tensor([n_v])
+        assert band_matched_error(tb, batch)["counted"][0] == 0

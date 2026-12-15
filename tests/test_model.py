@@ -173,3 +173,15 @@ def test_overlap_padding_stays_decoupled():
         alone = bands(m, a)
     assert torch.allclose(both[0, :, :1], alone, atol=1e-8)
     assert (both[0, :, 1:] > 50).all()
+
+
+def test_valence_electrons_per_structure():
+    from ase.data import atomic_numbers as Z
+
+    m = TightBindingModel(ModelConfig(basis="auto"))
+    batch = {
+        "z": torch.tensor([Z["Mg"], Z["Mg"], Z["Rh"]] + [Z["H"]] * 6 + [Z["Si"], Z["Gd"]]),
+        "atom_struct": torch.tensor([0] * 9 + [1, 1]),
+        "n_atoms": torch.tensor([9, 2]),
+    }
+    assert m.valence_electrons(batch).tolist() == [19, -1]  # Mg2RhH6; Gd's count is unknown

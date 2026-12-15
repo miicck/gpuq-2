@@ -83,12 +83,15 @@ def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
 
 
 @torch.no_grad()
-def evaluate(model, loader, loss_fn, device) -> dict:
+def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
     model.eval()
     tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0, "band_mae": 0.0, "band_rmse": 0.0}
+    tot["counted"] = 0.0
     n = n_bm = 0
     for batch in loader:
         batch = to_device(batch, device)
+        if count_offset:
+            batch["n_valence"] = model.valence_electrons(batch)
         eps = model(batch)
         out = loss_fn(eps, batch)
         bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
@@ -99,6 +102,7 @@ def evaluate(model, loader, loss_fn, device) -> dict:
         ok = torch.isfinite(bm["mae"])  # NaN where no band could be matched
         tot["band_mae"] += float(bm["mae"][ok].sum())
         tot["band_rmse"] += float(bm["rmse"][ok].sum())
+        tot["counted"] += float(bm["counted"].sum())
         n += S
         n_bm += int(ok.sum())
     model.train()
@@ -175,6 +179,13 @@ def main():
         default=1.0,
         help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
         "distance d (eV) from it (0: ignore them)",
+    )
+    p.add_argument(
+        "--band-offset",
+        choices=["count", "search"],
+        default="count",
+        help="band matching (loss and metric): TB/DFT band offset from the electron count where "
+        "known (count), or always the best-fitting offset (search)",
     )
     p.add_argument(
         "--overlap-penalty",
@@ -302,6 +313,8 @@ def main():
     while progress() < 1:
         for batch in train_dl:
             batch = to_device(batch, device)
+            if a.band_offset == "count":
+                batch["n_valence"] = model.valence_electrons(batch)
             try:
                 eps, aux = model(batch, return_aux=True)
                 out = loss_fn(eps, batch)
@@ -350,7 +363,10 @@ def main():
                 )
             if step % a.eval_every == 0 or finished:
                 t_val = time.time()
-                v = evaluate(model, val_dl if finished else val_sub_dl, loss_fn, device)
+                v = evaluate(
+                    model, val_dl if finished else val_sub_dl, loss_fn, device,
+                    count_offset=a.band_offset == "count",
+                )
                 n_val = len(val_ds) if finished else len(val_sub)
                 log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
                 if not finished:  # budget the full validation (+20%) before the deadline
@@ -358,7 +374,8 @@ def main():
                 print(
                     f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
                     f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
-                    f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV",
+                    f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
+                    f"(offset counted {v['counted']:.0%})",
                     flush=True,
                 )
                 log.writerow(

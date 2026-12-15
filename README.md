@@ -83,9 +83,15 @@ TB band i + o is paired with DFT band i at every k-point, with one index offset 
 The data keeps every computed DFT band, so bands outside the window have their partners. Bands
 beyond the overlap at either end go unmatched, except that every DFT band with any part in the
 window must be matched (TB must reproduce it), and so must every TB band with any part below
-e_max (DFT is complete there, so a TB band there without a partner is spurious). The offset is
-the one with the fewest unmatched required bands, then the lowest weighted error. The error is
-k-weighted over matched pairs with either energy inside the window.
+e_max (DFT is complete there, so a TB band there without a partner is spurious). The offset
+comes from counting electrons: the DFT calculation's count (from its occupations, exact on any
+k-mesh) less the valence electrons the TB basis describes leaves the semicore electrons, and
+o = -(semicore electrons) / 2. Without it, a spare TB band could pair with a deep semicore band,
+where the taper makes the pair nearly free. Where the count is unknown (f-block elements,
+except La, Ac and Th; Lu; data prepared before counts were stored) or odd, the offset is
+searched for: the one with the fewest unmatched required bands, then the lowest weighted error.
+`--band-offset search` always searches. The error is k-weighted over matched pairs with either
+energy inside the window.
 
 ## Tests
 

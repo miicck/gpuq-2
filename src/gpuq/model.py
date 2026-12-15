@@ -153,6 +153,21 @@ class TightBindingModel(nn.Module):
         self.register_buffer(
             "orbital_mask", self.element_basis.orbital_mask(cfg.max_z), persistent=False
         )
+        self.register_buffer(
+            "valence", self.element_basis.valence_table(cfg.max_z), persistent=False
+        )
+
+    def valence_electrons(self, batch: dict) -> torch.Tensor:
+        """(S,) electrons the TB basis describes in each structure; -1 if any element's is unknown."""
+        z = batch["z"].to(self.valence.device)
+        per_atom = self.valence[z]
+        struct = batch["atom_struct"].to(self.valence.device)
+        S = len(batch["n_atoms"])
+        total = torch.zeros(S, dtype=torch.int64, device=z.device).index_add_(0, struct, per_atom)
+        unknown = torch.zeros(S, dtype=torch.int64, device=z.device).index_add_(
+            0, struct, (per_atom < 0).long()
+        )
+        return torch.where(unknown > 0, -1, total)
 
     # -----------------------------------------------------------------------------------------
     def tb_parameters(self, batch: dict) -> dict:

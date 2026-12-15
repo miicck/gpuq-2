@@ -155,14 +155,21 @@ def match_bands(
     - every TB band with any part at or below e_max: DFT is complete there, so it has a partner.
 
     Other bands (semicore, DFT bands the TB basis lacks, TB bands above the computed DFT
-    spectrum) are free at the ends. The offset is the one with the fewest unmatched required
-    bands, then the lowest weighted mean pair loss, with weights from pair_weights (huber_delta
-    None: squared error).
+    spectrum) are free at the ends.
+
+    The offset comes from counting electrons where the batch allows it: with "n_electrons" (DFT)
+    and "n_valence" (what the TB basis describes; -1: unknown) the DFT bands below the TB ones
+    number (n_electrons - n_valence) / 2, so o = -(n_electrons - n_valence) / 2. This stops
+    spare TB bands being parked deep, on DFT semicore bands, where the taper makes them free.
+    Elsewhere (unknown or odd counts, an offset out of range) the offset is searched: the one
+    with the fewest unmatched required bands, then the lowest weighted mean pair loss, with
+    weights from pair_weights (huber_delta None: squared error).
 
     eps_tb (S, K, B_tb) sorted TB eigenvalues; batch padding (DFT eig >= dft_pad, TB eps >= tb_pad,
     kw = 0) is ignored. Returns "j": the TB partner of each DFT band (S, B_dft), clamped to a valid
     index where unmatched; "matched" (S, B_dft); "offset" (S,); "violations" (S,): required bands
-    left unmatched (0 unless TB and DFT cannot be reconciled).
+    left unmatched (0 unless TB and DFT cannot be reconciled); "counted" (S,): the offset came
+    from the electron count.
     """
     d, t, kw = batch["eig"].float(), eps_tb.detach().float(), batch["kw"].float()
     S, K, Bd = d.shape
@@ -218,6 +225,14 @@ def match_bands(
     # fewest violations first, then the lowest mean loss
     key = viol.double() * 1e12 + mean.double()
     best = key.argmin(-1)
+    counted = torch.zeros(S, dtype=torch.bool, device=d.device)
+    if "n_electrons" in batch and "n_valence" in batch:
+        n_e = batch["n_electrons"].to(d.device)
+        n_v = batch["n_valence"].to(d.device)
+        diff = n_e - n_v
+        o = -torch.div(diff, 2, rounding_mode="floor")
+        counted = (n_e >= 0) & (n_v >= 0) & (diff % 2 == 0) & (o >= -nd) & (o <= nt)
+        best = torch.where(counted, o + Bd, best)
     offset = offs[best]
     j = idx_d[None, :] + offset[:, None]
     matched = (idx_d[None, :] < nd[:, None]) & (j >= 0) & (j < nt[:, None])
@@ -226,6 +241,7 @@ def match_bands(
         "matched": matched,
         "offset": offset,
         "violations": viol.gather(-1, best[:, None]).squeeze(-1),
+        "counted": counted,
     }
 
 
@@ -257,7 +273,8 @@ def band_matched_error(
     Band error with bands matched by index (see match_bands, matched with the given taper and
     squared error). The error itself is a hard-window average: every matched (k, band) pair with
     either energy inside (e_lo, e_max] counts, k-weighted. Returns per-structure "mae" and "rmse"
-    (eV; NaN if no pair is in the window), "offset" and "violations".
+    (eV; NaN if no pair is in the window), "offset", "violations" and "counted" (offset from the
+    electron count).
     """
     m = match_bands(eps_tb, batch, e_lo, taper, tb_pad=tb_pad, dft_pad=dft_pad)
     S, K, Bd = batch["eig"].shape
@@ -284,6 +301,7 @@ def band_matched_error(
         "rmse": torch.where(n > 0, rmse, nan).float().cpu(),
         "offset": m["offset"].float().cpu(),
         "violations": m["violations"].float().cpu(),
+        "counted": m["counted"].float().cpu(),
     }
 
 

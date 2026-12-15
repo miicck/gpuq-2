@@ -40,6 +40,7 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--until", "+4s"],
         ["--loss", "band"],
         ["--loss", "band", "--band-taper", "0"],
+        ["--loss", "band", "--band-offset", "search"],
     ],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
