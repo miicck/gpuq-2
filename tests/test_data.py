@@ -44,6 +44,8 @@ def test_process_row_converts_units_and_keeps_every_band():
         "xml k point weights": [1.0, 3.0],
         "xml eigenvalues": eig.tolist(),
         "xml fermi energy": 0.5,
+        # two filled bands at every k: 4 electrons
+        "xml occupations": [[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
         "atomic numbers": [11],
         "atom fractional coordinates": [[0, 0, 0]],
     }
@@ -56,6 +58,9 @@ def test_process_row_converts_units_and_keeps_every_band():
     assert np.allclose(rec["kw"], [0.25, 0.75])
     # top band minimum is 0.1 Ry = 1.36 eV above E_F, so window is cut below that
     assert np.isclose(rec["e_max"], 0.1 * RYDBERG_EV - 0.25, atol=1e-6)
+    assert rec["n_electrons"] == 4  # 2 filled bands, spin-degenerate
+    row["xml occupations"] = [[1.0, 0.5, 0.0], [1.0, 1.0, 0.0]]  # 2*(1.5/4 + 2*3/4) = 3.75
+    assert process_row(row, e_hi=4.0)["n_electrons"] == -1
 
 
 def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():

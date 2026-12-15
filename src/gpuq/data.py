@@ -31,6 +31,7 @@ XML_COLUMNS = [
     "xml k point weights",
     "xml eigenvalues",
     "xml fermi energy",
+    "xml occupations",
 ]
 PRIMARY_COLUMNS = ["id", "lattice", "atomic numbers", "atom fractional coordinates"]
 
@@ -62,6 +63,16 @@ def process_row(row: dict, e_hi: float) -> dict | None:
     if e_max < 0.5:
         return None
     w = np.asarray(row["xml k point weights"], dtype=np.float64)
+    # Electron count: QE sets E_F so the weighted occupations sum to it on its own k-mesh, so it
+    # is exact however coarse the mesh. -1 if the occupations are missing or not an integer count.
+    n_electrons = -1
+    occ = row.get("xml occupations")
+    if occ is not None:
+        occ = np.asarray(occ, dtype=np.float64)
+        if occ.shape == eig.shape:
+            n = 2.0 * float((w[:, None] * occ).sum() / w.sum())
+            if abs(n - round(n)) < 1e-3:
+                n_electrons = int(round(n))
     z = np.asarray(row["atomic numbers"], dtype=np.int16)
     frac = np.asarray(row["atom fractional coordinates"], dtype=np.float64)
     if frac.shape != (len(z), 3):
@@ -77,6 +88,7 @@ def process_row(row: dict, e_hi: float) -> dict | None:
         "nb": int(eig.shape[1]),
         "eig": eig.astype(np.float32).ravel().tolist(),
         "e_max": float(e_max),
+        "n_electrons": n_electrons,
     }
 
 
@@ -202,6 +214,12 @@ class BandDataset(torch.utils.data.Dataset):
         self.ids = df["id"].to_list()
         self.nb = df["nb"].to_numpy()
         self.e_max = df["e_max"].to_numpy().astype(np.float32)
+        # DFT electron count (-1: unknown, e.g. data prepared before it was stored)
+        self.n_electrons = (
+            df["n_electrons"].to_numpy().astype(np.int64)
+            if "n_electrons" in df.columns
+            else np.full(len(df), -1, np.int64)
+        )
         self.z = _Ragged(df["z"], np.int64)
         self.frac = _Ragged(df["frac"], np.float64, 3)
         self.lattice = _Ragged(df["lattice"], np.float64, 3)
@@ -244,6 +262,7 @@ class BandDataset(torch.utils.data.Dataset):
             "kw": kw,
             "eig": eig,
             "e_max": self.e_max[i],
+            "n_electrons": int(self.n_electrons[i]),
         }
 
 
@@ -353,6 +372,7 @@ def collate(samples: list[dict], neighbors: NeighborConfig) -> dict:
         "kw": torch.from_numpy(kw),
         "eig": torch.from_numpy(eig),
         "e_max": torch.tensor([s["e_max"] for s in samples], dtype=torch.float32),
+        "n_electrons": torch.tensor([s.get("n_electrons", -1) for s in samples]),
     }
 
 
