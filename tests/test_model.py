@@ -140,6 +140,19 @@ def test_bands_do_not_depend_on_batch_partners():
     assert torch.allclose(both[0, :1, : ea.shape[-1]], ea, atol=1e-8)
     assert torch.allclose(both[1, :, : eb.shape[-1]], eb, atol=1e-8)
     assert (both[0, :1, ea.shape[-1] :] > 50).all()  # padding sits far above any window
+    assert (both[0, 1:] == PAD_ENERGY).all()  # a's padding k-point is never diagonalised
+
+
+def test_overlap_min_eig_is_infinite_on_padding_k_points():
+    m = make_model("auto", overlap=True)
+    rng = np.random.default_rng(9)
+    a = sample(rng.uniform(size=(2, 3)), 3 * np.eye(3), [1, 8], [[0.1, 0.2, 0.3]])
+    c = sample(rng.uniform(size=(2, 3)), 3 * np.eye(3), [6, 8], [[0.0, 0.1, 0.2], [0.2, 0, 0]])
+    with torch.no_grad():
+        eps, aux = m(double(collate([a, c], m.cfg.neighbors)), return_aux=True)
+    lam = aux["overlap_min_eig"]
+    assert lam.shape == eps.shape[:2]
+    assert torch.isinf(lam[0, 1]) and torch.isfinite(lam[0, 0]) and torch.isfinite(lam[1]).all()
 
 
 def test_global_shift_moves_all_bands_rigidly():

@@ -239,6 +239,7 @@ class TightBindingModel(nn.Module):
         diag: torch.Tensor,
         pad_diag: float,
         kfrac: torch.Tensor | None = None,
+        kmask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Bloch sum M(k) = diag + sum_bonds [B e^{2 pi i k.n} + h.c.] on each structure's real
@@ -246,7 +247,8 @@ class TightBindingModel(nn.Module):
         layout) and `diag` (N_atoms, n_orb) the per-atom diagonal. Only the real orbital pairs of
         each bond are scatter-added, straight into place. Structures with fewer orbitals than N
         are padded with decoupled states whose diagonal is `pad_diag`. kfrac (S, K, 3) defaults
-        to the batch's k-points.
+        to the batch's k-points. With kmask (S, K), only those k-points' matrices, flattened:
+        (kmask.sum(), N, N), in kmask.nonzero() order.
         """
         kfrac = batch["kfrac"] if kfrac is None else kfrac
         S, K = kfrac.shape[:2]
@@ -262,45 +264,78 @@ class TightBindingModel(nn.Module):
 
         M = contrib.new_zeros(S * N * N, K).index_add_(0, target, contrib)
         M = M.view(S, N, N, K).permute(0, 3, 1, 2)
-        M = M + M.conj().transpose(-1, -2)
         d = diag.new_full((S * N,), pad_diag)
         d[(batch["atom_struct"].unsqueeze(-1) * N + row)[mask]] = diag[mask]
-        return M + torch.diag_embed(d.view(S, 1, N).expand(S, K, N).to(M.dtype))
+        d = d.view(S, 1, N).expand(S, K, N)
+        if kmask is not None:
+            M, d = M[kmask], d[kmask]
+        M = M + M.conj().transpose(-1, -2)
+        return M + torch.diag_embed(d.to(M.dtype))
 
     def hamiltonian(
-        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None, layout: dict | None = None
+        self,
+        batch: dict,
+        tb: dict,
+        kfrac: torch.Tensor | None = None,
+        layout: dict | None = None,
+        kmask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Bloch Hamiltonians (S, K, N, N) on each structure's real orbitals only (per-element
-        basis), padded with decoupled states at PAD_ENERGY.
+        basis), padded with decoupled states at PAD_ENERGY. kmask: see bloch.
         """
         layout = self.layout(batch) if layout is None else layout
         return self.bloch(
-            batch, layout, tb["edge_mask"], tb["blocks"], tb["onsite"], PAD_ENERGY, kfrac
+            batch, layout, tb["edge_mask"], tb["blocks"], tb["onsite"], PAD_ENERGY, kfrac, kmask
         )
 
     def overlap(
-        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None, layout: dict | None = None
+        self,
+        batch: dict,
+        tb: dict,
+        kfrac: torch.Tensor | None = None,
+        layout: dict | None = None,
+        kmask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Overlap matrices S(k) (S, K, N, N): identity on-site, padding included."""
         layout = self.layout(batch) if layout is None else layout
         ones = torch.ones_like(tb["onsite"])
-        return self.bloch(batch, layout, tb["edge_mask"], tb["overlap_blocks"], ones, 1.0, kfrac)
+        return self.bloch(
+            batch, layout, tb["edge_mask"], tb["overlap_blocks"], ones, 1.0, kfrac, kmask
+        )
+
+    @staticmethod
+    def real_k(batch: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
+        """(S, K) bool: the k-points that are not batch padding (all of an explicit kfrac)."""
+        if kfrac is not None:
+            return torch.ones(kfrac.shape[:2], dtype=torch.bool, device=kfrac.device)
+        K = batch["kfrac"].shape[1]
+        if "n_k" not in batch:
+            return batch["kw"] > 0
+        n_k = batch["n_k"].to(batch["kfrac"].device)
+        return torch.arange(K, device=n_k.device) < n_k.unsqueeze(-1)
 
     def forward(self, batch: dict, kfrac: torch.Tensor | None = None, return_aux: bool = False):
         """
-        Predicted band energies (S, K, N), sorted, in eV relative to the DFT Fermi level.
+        Predicted band energies (S, K, N), sorted, in eV relative to the DFT Fermi level. Only
+        real k-points are diagonalised (one flat batch of matrices); batch-padding k-points get
+        PAD_ENERGY.
 
         With return_aux, also a dict of auxiliary outputs: for the non-orthogonal model,
-        "overlap_min_eig" (S, K), the smallest eigenvalue of each overlap matrix.
+        "overlap_min_eig" (S, K), the smallest eigenvalue of each overlap matrix (+inf at
+        padding k-points).
         """
         tb = self.tb_parameters(batch)
         layout = self.layout(batch)
-        H = self.hamiltonian(batch, tb, kfrac, layout)
+        kmask = self.real_k(batch, kfrac)
+        H = self.hamiltonian(batch, tb, kfrac, layout, kmask)
         aux = {}
         if self.overlap_head is None:
-            eps = torch.linalg.eigvalsh(H)
+            e = torch.linalg.eigvalsh(H)
         else:
-            Smat = self.overlap(batch, tb, kfrac, layout)
-            eps, aux["overlap_min_eig"] = generalized_eigvalsh(H, Smat, self.cfg.overlap_floor)
+            Smat = self.overlap(batch, tb, kfrac, layout, kmask)
+            e, lam = generalized_eigvalsh(H, Smat, self.cfg.overlap_floor)
+            aux["overlap_min_eig"] = lam.new_full(kmask.shape, math.inf).masked_scatter(kmask, lam)
+        eps = e.new_full((*kmask.shape, layout["N"]), PAD_ENERGY)
+        eps = eps.masked_scatter(kmask.unsqueeze(-1), e)
         return (eps, aux) if return_aux else eps
