@@ -361,6 +361,7 @@ def collate(samples: list[dict], neighbors: NeighborConfig) -> dict:
         "atom_struct": torch.from_numpy(np.repeat(np.arange(S), nat)),
         "atom_local": torch.from_numpy(np.concatenate([np.arange(n) for n in nat])),
         "n_atoms": torch.from_numpy(nat),
+        "n_k": torch.from_numpy(nk),
         "edge_i": torch.from_numpy(e["i"]),
         "edge_j": torch.from_numpy(e["j"]),
         "edge_n": torch.from_numpy(e["n"].astype(np.float32)),

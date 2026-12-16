@@ -374,6 +374,7 @@ def main():
                 if "overlap_min_eig" in aux:
                     # keep every S comfortably positive definite (2 x the hard floor)
                     lam = aux["overlap_min_eig"]
+                    lam = lam[torch.isfinite(lam)]  # real k-points only
                     gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
                     out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
                     run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
