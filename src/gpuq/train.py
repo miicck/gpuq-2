@@ -185,7 +185,7 @@ def main():
     p.add_argument(
         "--max-cost",
         type=float,
-        default=5e5,
+        default=3e7,
         help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
     )
     p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
@@ -281,7 +281,11 @@ def main():
     val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
-        neighbors=cfg.neighbors, max_cost=a.max_cost, max_batch=a.max_batch, workers=a.workers
+        neighbors=cfg.neighbors,
+        basis=model.element_basis,
+        max_cost=a.max_cost,
+        max_batch=a.max_batch,
+        workers=a.workers,
     )
     train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)

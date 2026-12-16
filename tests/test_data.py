@@ -67,10 +67,10 @@ def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
     from gpuq.data import SizeBucketBatchSampler
 
     rng = np.random.default_rng(0)
-    n_atoms = rng.integers(1, 40, size=2000)
+    n_orb = rng.integers(1, 300, size=2000)
     n_k = rng.integers(1, 300, size=2000)
-    n_bonds = n_atoms * rng.uniform(10, 200, size=2000)  # dense cells have many more bonds
-    s = SizeBucketBatchSampler(n_atoms, n_k, n_bonds, max_cost=2e6, max_batch=32)
+    n_pairs = n_orb * rng.uniform(100, 2000, size=2000)  # dense cells have many more bonds
+    s = SizeBucketBatchSampler(n_orb, n_k, n_pairs, max_cost=1e8, max_batch=32)
     for _ in range(2):  # two epochs, differently shuffled
         batches = list(s)
         flat = np.concatenate(batches)
@@ -78,8 +78,8 @@ def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
         for b in batches:
             assert len(b) <= 32
             if len(b) > 1:
-                cost = s.cost(len(b), n_k[b].max(), n_atoms[b].max(), n_bonds[b].sum())
-                assert cost <= 2e6
+                cost = s.cost(len(b), n_k[b].max(), n_orb[b].max(), n_pairs[b].sum())
+                assert cost <= 1e8
     assert abs(len(batches) - len(s)) <= 0.05 * len(s)
 
 
@@ -152,6 +152,11 @@ def test_band_dataset_subsamples_large_k_meshes(tmp_path):
     assert np.isclose(
         ds.edge_estimate(NeighborConfig(10, 1.0, 1.0))[0], (1 / 8) * 4 / 3 * np.pi / 2
     )
+    # matrix size in the per-element basis
+    from gpuq.orbitals import ElementBasis
+
+    assert ds.orbital_counts(ElementBasis("auto")).tolist() == [1]  # one H atom: s only
+    assert ds.orbital_counts(ElementBasis("spd")).tolist() == [9]
 
 
 def test_adaptive_neighbors_include_degenerate_shells():
