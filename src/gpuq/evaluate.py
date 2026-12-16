@@ -16,7 +16,14 @@ from gpuq.train import load_checkpoint, setup_device
 def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
-    loader = make_loader(ds, model.cfg.neighbors, shuffle=False, max_cost=max_cost, workers=workers)
+    loader = make_loader(
+        ds,
+        model.cfg.neighbors,
+        model.element_basis,
+        shuffle=False,
+        max_cost=max_cost,
+        workers=workers,
+    )
     for batch in loader:
         batch = to_device(batch, device)
         batch["n_valence"] = model.valence_electrons(batch)
@@ -145,7 +152,7 @@ def main():
         "this fractional-coordinate distance of a path point",
     )
     p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
-    p.add_argument("--max-cost", type=float, default=5e5, help="padded-size budget per batch")
+    p.add_argument("--max-cost", type=float, default=3e7, help="padded-size budget per batch")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
