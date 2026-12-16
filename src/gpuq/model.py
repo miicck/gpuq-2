@@ -23,7 +23,7 @@ from torch import nn
 from gpuq.data import NeighborConfig
 from gpuq.orbitals import ElementBasis, bond_rotations, orbital_rotations
 
-PAD_ENERGY = 100.0  # eV, diagonal of padded orbitals (well outside any fitting window)
+PAD_ENERGY = 100.0  # eV, diagonal of padding states (well outside any fitting window)
 
 
 @dataclass
@@ -127,7 +127,7 @@ class TightBindingModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.element_basis = ElementBasis(cfg.basis)
-        self.basis = self.element_basis.padded  # per-atom layout used during assembly
+        self.basis = self.element_basis.padded  # per-atom layout of the predicted parameters
         H = cfg.hidden
         self.embed = nn.Embedding(cfg.max_z + 1, H)
         self.rbf = RadialBasis(cfg.n_rbf, cfg.max_cutoff)
@@ -211,92 +211,81 @@ class TightBindingModel(nn.Module):
         return D @ V.view(-1, no, no) @ D.transpose(1, 2)
 
     # -----------------------------------------------------------------------------------------
-    def padded_bloch(
+    def layout(self, batch: dict) -> dict:
+        """
+        Where each atom's real orbitals sit in its structure's matrix: the structure's atoms'
+        real orbitals in order, nothing for orbitals an element lacks. Atoms must be grouped by
+        structure, in order (as collate lays them out).
+
+        "mask" (N_atoms, n_orb): which per-atom-layout orbitals the atom has; "row" (N_atoms,
+        n_orb): their row in the structure's matrix (meaningless where not in mask); "n_orb"
+        (S,): orbitals in each structure; "N": the batch maximum, the size of every matrix.
+        """
+        struct = batch["atom_struct"]
+        mask = self.orbital_mask[batch["z"]]
+        per_atom = mask.sum(-1)
+        n_orb = torch.zeros(len(batch["n_atoms"]), dtype=per_atom.dtype, device=mask.device)
+        n_orb.index_add_(0, struct, per_atom)
+        first = per_atom.cumsum(0) - per_atom - (n_orb.cumsum(0) - n_orb)[struct]
+        row = first.unsqueeze(-1) + mask.cumsum(-1) - 1
+        return {"mask": mask, "row": row, "n_orb": n_orb, "N": int(n_orb.max())}
+
+    def bloch(
         self,
         batch: dict,
+        layout: dict,
         edge_mask: torch.Tensor,
         blocks: torch.Tensor,
         diag: torch.Tensor,
+        pad_diag: float,
         kfrac: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Bloch sum M(k) = diag + sum_bonds [B e^{2 pi i k.n} + h.c.] in the padded per-atom layout,
-        (S, K, A * n_orb, A * n_orb). `blocks` are the canonical bonds' lab-frame blocks and
-        `diag` (S, A, n_orb) the diagonal, padded atoms included. kfrac (S, K, 3) defaults to the
-        batch's k-points.
+        Bloch sum M(k) = diag + sum_bonds [B e^{2 pi i k.n} + h.c.] on each structure's real
+        orbitals, (S, K, N, N). `blocks` are the canonical bonds' lab-frame blocks (per-atom
+        layout) and `diag` (N_atoms, n_orb) the per-atom diagonal. Only the real orbital pairs of
+        each bond are scatter-added, straight into place. Structures with fewer orbitals than N
+        are padded with decoupled states whose diagonal is `pad_diag`. kfrac (S, K, 3) defaults
+        to the batch's k-points.
         """
         kfrac = batch["kfrac"] if kfrac is None else kfrac
         S, K = kfrac.shape[:2]
-        A = int(batch["n_atoms"].max())
-        no = self.basis.n_orb
-        N = A * no
+        N, mask, row = layout["N"], layout["mask"], layout["row"]
         es = batch["edge_struct"][edge_mask]
-        li = batch["atom_local"][batch["edge_i"][edge_mask]]
-        lj = batch["atom_local"][batch["edge_j"][edge_mask]]
+        i, j = batch["edge_i"][edge_mask], batch["edge_j"][edge_mask]
 
+        e, a, b = (mask[i].unsqueeze(-1) & mask[j].unsqueeze(-2)).nonzero(as_tuple=True)
+        target = (es[e] * N + row[i[e], a]) * N + row[j[e], b]
         theta = 2 * math.pi * (kfrac[es] * batch["edge_n"][edge_mask].unsqueeze(1)).sum(-1)
         phase = torch.polar(torch.ones_like(theta), theta)  # (E, K)
-        contrib = phase[:, :, None, None] * blocks.to(phase.dtype)[:, None]  # (E, K, no, no)
+        contrib = phase[e] * blocks[e, a, b].to(phase.dtype).unsqueeze(-1)  # (pairs, K)
 
-        Mb = contrib.new_zeros(S * A * A, K, no, no)
-        Mb.index_add_(0, (es * A + li) * A + lj, contrib)
-        Mk = Mb.view(S, A, A, K, no, no).permute(0, 3, 1, 4, 2, 5).reshape(S, K, N, N)
-        Mk = Mk + Mk.conj().transpose(-1, -2)
-        return Mk + torch.diag_embed(diag.reshape(S, 1, N).expand(S, K, N).to(Mk.dtype))
+        M = contrib.new_zeros(S * N * N, K).index_add_(0, target, contrib)
+        M = M.view(S, N, N, K).permute(0, 3, 1, 2)
+        M = M + M.conj().transpose(-1, -2)
+        d = diag.new_full((S * N,), pad_diag)
+        d[(batch["atom_struct"].unsqueeze(-1) * N + row)[mask]] = diag[mask]
+        return M + torch.diag_embed(d.view(S, 1, N).expand(S, K, N).to(M.dtype))
 
-    def padded_hamiltonian(
-        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None
+    def hamiltonian(
+        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None, layout: dict | None = None
     ) -> torch.Tensor:
-        """H(k) in the padded layout, padded atoms on the diagonal at PAD_ENERGY."""
-        S, A = len(batch["n_atoms"]), int(batch["n_atoms"].max())
-        diag = tb["onsite"].new_full((S, A, self.basis.n_orb), PAD_ENERGY)
-        diag[batch["atom_struct"], batch["atom_local"]] = tb["onsite"]
-        return self.padded_bloch(batch, tb["edge_mask"], tb["blocks"], diag, kfrac)
-
-    def compact_index(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        For each structure, the padded-layout indices of the orbitals its atoms really have,
-        padded to the batch maximum: (idx (S, Nc), valid (S, Nc)).
-        """
-        S, A, no = len(batch["n_atoms"]), int(batch["n_atoms"].max()), self.basis.n_orb
-        has = torch.zeros(S, A, no, dtype=torch.bool, device=batch["z"].device)
-        has[batch["atom_struct"], batch["atom_local"]] = self.orbital_mask[batch["z"]]
-        has = has.view(S, A * no)
-        n = has.sum(-1)
-        order = torch.sort((~has).to(torch.uint8), dim=-1, stable=True).indices
-        idx = order[:, : int(n.max())]
-        valid = torch.arange(idx.shape[1], device=idx.device) < n.unsqueeze(-1)
-        return idx, valid
-
-    def compact(self, batch: dict, M: torch.Tensor, pad_diag: float) -> torch.Tensor:
-        """
-        Reduce padded-layout matrices (S, K, N, N) to each structure's real orbitals,
-        (S, K, Nc, Nc). Structures with fewer orbitals than the batch maximum are padded with
-        decoupled states whose diagonal is `pad_diag`.
-        """
-        idx, valid = self.compact_index(batch)
-        S, K, N = M.shape[:3]
-        Nc = idx.shape[1]
-        M = torch.gather(M, 2, idx[:, None, :, None].expand(S, K, Nc, N))
-        M = torch.gather(M, 3, idx[:, None, None, :].expand(S, K, Nc, Nc))
-        pair = (valid.unsqueeze(-1) & valid.unsqueeze(-2))[:, None]
-        M = torch.where(pair, M, torch.zeros((), dtype=M.dtype, device=M.device))
-        pad = torch.where(valid, 0.0, pad_diag).to(M.dtype)
-        return M + torch.diag_embed(pad[:, None].expand(S, K, Nc))
-
-    def hamiltonian(self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
-        """
-        Bloch Hamiltonians (S, K, Nc, Nc) on each structure's real orbitals only (per-element
+        Bloch Hamiltonians (S, K, N, N) on each structure's real orbitals only (per-element
         basis), padded with decoupled states at PAD_ENERGY.
         """
-        return self.compact(batch, self.padded_hamiltonian(batch, tb, kfrac), PAD_ENERGY)
+        layout = self.layout(batch) if layout is None else layout
+        return self.bloch(
+            batch, layout, tb["edge_mask"], tb["blocks"], tb["onsite"], PAD_ENERGY, kfrac
+        )
 
-    def overlap(self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None) -> torch.Tensor:
-        """Overlap matrices S(k) (S, K, Nc, Nc): identity on-site, padding included."""
-        n_s, A = len(batch["n_atoms"]), int(batch["n_atoms"].max())
-        diag = tb["onsite"].new_ones((n_s, A, self.basis.n_orb))
-        Sp = self.padded_bloch(batch, tb["edge_mask"], tb["overlap_blocks"], diag, kfrac)
-        return self.compact(batch, Sp, 1.0)
+    def overlap(
+        self, batch: dict, tb: dict, kfrac: torch.Tensor | None = None, layout: dict | None = None
+    ) -> torch.Tensor:
+        """Overlap matrices S(k) (S, K, N, N): identity on-site, padding included."""
+        layout = self.layout(batch) if layout is None else layout
+        ones = torch.ones_like(tb["onsite"])
+        return self.bloch(batch, layout, tb["edge_mask"], tb["overlap_blocks"], ones, 1.0, kfrac)
 
     def forward(self, batch: dict, kfrac: torch.Tensor | None = None, return_aux: bool = False):
         """
@@ -306,11 +295,12 @@ class TightBindingModel(nn.Module):
         "overlap_min_eig" (S, K), the smallest eigenvalue of each overlap matrix.
         """
         tb = self.tb_parameters(batch)
-        H = self.hamiltonian(batch, tb, kfrac)
+        layout = self.layout(batch)
+        H = self.hamiltonian(batch, tb, kfrac, layout)
         aux = {}
         if self.overlap_head is None:
             eps = torch.linalg.eigvalsh(H)
         else:
-            Smat = self.overlap(batch, tb, kfrac)
+            Smat = self.overlap(batch, tb, kfrac, layout)
             eps, aux["overlap_min_eig"] = generalized_eigvalsh(H, Smat, self.cfg.overlap_floor)
         return (eps, aux) if return_aux else eps

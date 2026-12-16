@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from gpuq.data import collate
-from gpuq.model import ModelConfig, TightBindingModel
+from gpuq.model import PAD_ENERGY, ModelConfig, TightBindingModel
 from tests.helpers import bands, random_rotation, sample
 
 
@@ -78,22 +78,53 @@ def test_hydrogen_gets_one_band_per_atom():
     assert e.shape[-1] == 3
 
 
-def test_compact_hamiltonian_is_the_real_orbital_submatrix():
-    m = make_model("auto")
-    smp = sample(
-        np.random.default_rng(3).uniform(size=(3, 3)),
-        3 * np.eye(3),
-        [1, 6, 26],
-        [[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]],
-    )
-    b = double(collate([smp], m.cfg.neighbors))
+def reference_bloch(m, b, s, blocks, diag, pad, N):
+    """
+    Structure s's Bloch matrices built the slow, obvious way: every atom's full per-atom block,
+    one bond at a time, then reduced to the real orbitals and padded to N with `pad`.
+    """
+    no = m.basis.n_orb
+    atoms = (b["atom_struct"] == s).nonzero().flatten()
+    a0, nat = int(atoms[0]), len(atoms)
+    k = b["kfrac"][s]
+    M = torch.zeros(len(k), nat * no, nat * no, dtype=torch.complex128)
+    canon = b["edge_canonical"].nonzero().flatten()
+    for c, e in enumerate(canon.tolist()):
+        if int(b["edge_struct"][e]) != s:
+            continue
+        i, j = int(b["edge_i"][e]) - a0, int(b["edge_j"][e]) - a0
+        ph = torch.exp(2j * np.pi * (k.double() @ b["edge_n"][e].double()))
+        M[:, i * no : (i + 1) * no, j * no : (j + 1) * no] += ph[:, None, None] * blocks[c]
+    M = M + M.conj().transpose(-1, -2)
+    M = M + torch.diag_embed(diag[atoms].reshape(-1).to(M.dtype)).unsqueeze(0)
+    keep = m.orbital_mask[b["z"][atoms]].reshape(-1).nonzero().flatten()
+    M = M[:, keep][:, :, keep]
+    out = torch.diag_embed(torch.full((len(k), N), pad, dtype=M.dtype))
+    out[:, : len(keep), : len(keep)] = M
+    return out
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_bloch_matrices_match_a_bond_by_bond_reference(overlap):
+    m = make_model("auto", overlap=overlap)
+    rng = np.random.default_rng(3)
+    smps = [
+        sample(rng.uniform(size=(3, 3)), 3 * np.eye(3), [1, 6, 26], [[0.1, 0.2, 0.3], [0, 0, 0]]),
+        sample(rng.uniform(size=(2, 3)), 2.8 * np.eye(3), [8, 1], [[0.3, 0.1, 0.0], [0.5, 0, 0]]),
+    ]
+    b = double(collate(smps, m.cfg.neighbors))
     with torch.no_grad():
         tb = m.tb_parameters(b)
-        Hp, Hc = m.padded_hamiltonian(b, tb), m.hamiltonian(b, tb)
-    # H: s (orbital 0); C: s,p (9..12); Fe: all 9 (18..26)
-    keep = [0] + list(range(9, 13)) + list(range(18, 27))
-    assert Hc.shape[-1] == len(keep)
-    assert torch.equal(Hc, Hp[:, :, keep][:, :, :, keep])
+        H = m.hamiltonian(b, tb)
+        S = m.overlap(b, tb) if overlap else None
+    assert H.shape[-1] == 1 + 4 + 9  # H: s; C: sp; Fe: spd
+    for s in range(2):
+        ref = reference_bloch(m, b, s, tb["blocks"], tb["onsite"], PAD_ENERGY, H.shape[-1])
+        assert torch.allclose(H[s], ref, atol=1e-10)
+        if overlap:
+            ones = torch.ones_like(tb["onsite"])
+            ref = reference_bloch(m, b, s, tb["overlap_blocks"], ones, 1.0, H.shape[-1])
+            assert torch.allclose(S[s], ref, atol=1e-10)
 
 
 def test_bands_do_not_depend_on_batch_partners():
