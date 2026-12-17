@@ -86,6 +86,8 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     rows = list(csv.DictReader(log))
     assert all(float(r["train_sps"]) > 0 for r in rows)
     assert all(float(r["val_band_mae"]) >= 0 for r in rows)
+    if "--until" not in extra:  # progress counts structures: exactly 2 epochs of them
+        assert float(rows[-1]["epoch"]) == 2.0
     batches = list(csv.DictReader((out / "batches.csv").read_text().splitlines()))
     train_rows = [r for r in batches if r["is_training"] == "1"]
     val_rows = [r for r in batches if r["is_training"] == "0"]

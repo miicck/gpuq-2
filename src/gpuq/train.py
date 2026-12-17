@@ -307,8 +307,9 @@ def main():
     else:
         loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
-    total = int(a.epochs * len(train_dl))
-    step, best = 0, best0
+    # Progress counts structures seen, not steps, so it doesn't depend on how batches are sized
+    total = a.epochs * len(train_ds)
+    step, seen, best = 0, 0, best0
     t0 = time.time()
     deadline = parse_deadline(a.until).timestamp() if a.until else None
     if deadline is not None:
@@ -316,9 +317,9 @@ def main():
     final_val_time = 0.0  # estimate of the final full validation, scaled from the subset
 
     def progress() -> float:
-        """Fraction of training done: by steps, or by wall-clock time with --until."""
+        """Fraction of training done: by structures seen, or by wall-clock time with --until."""
         if deadline is None:
-            return min(step, total) / total
+            return min(seen, total) / total
         return min(1.0, (time.time() - t0) / max(deadline - final_val_time - t0, 1e-9))
 
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -394,6 +395,7 @@ def main():
             opt.step()
             sched.step()
             step += 1
+            seen += len(batch["n_atoms"])
             run_loss += out["loss"].item()
             run_w1 += float(out["w1"].mean())
             run_n += 1
@@ -410,8 +412,7 @@ def main():
                 win_structs, win_t0 = 0, time.time()
             if step % 100 == 0:
                 print(
-                    (f"step {step}/{total} " if deadline is None else f"step {step} ")
-                    + f"({progress():.1%}) ep {step / len(train_dl):.2f} "
+                    f"step {step} ({progress():.1%}) ep {seen / len(train_ds):.2f} "
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
                     f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
@@ -442,7 +443,7 @@ def main():
                 log.writerow(
                     [
                         step0 + step,
-                        f"{epoch0 + step / len(train_dl):.3f}",
+                        f"{epoch0 + seen / len(train_ds):.3f}",
                         f"{time0 + time.time() - t0:.0f}",
                         f"{sched.get_last_lr()[0]:.3e}",
                         f"{run_loss / run_n:.5f}",
