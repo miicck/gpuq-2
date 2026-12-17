@@ -8,6 +8,7 @@ import shutil
 import time
 from datetime import datetime, timedelta
 
+import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
@@ -24,6 +25,7 @@ BATCH_LOG_COLUMNS = (
     "band_mae",
     "band_rmse",
     "lr",
+    "epc_loss",
     "time",
 )
 LOG_COLUMNS = (
@@ -39,13 +41,15 @@ LOG_COLUMNS = (
     "train_sps",
     "val_band_mae",
     "val_band_rmse",
+    "val_epc_loss",
 )
 
 
-def previous_run(out: str) -> dict:
+def previous_run(out: str, epc_weight: float = 0.0) -> dict:
     """
     Where an earlier run in `out` stopped, for --append: its last log.csv step, epoch and time,
-    the later of that and batches.csv's last time, and its best val loss.
+    the later of that and batches.csv's last time, and its best val loss (plus epc_weight x its
+    EPC loss, where it was logged).
     """
     with open(os.path.join(out, "log.csv")) as f:
         rows = list(csv.DictReader(f))
@@ -66,8 +70,13 @@ def previous_run(out: str) -> dict:
         "step": int(last["step"]),
         "epoch": float(last["epoch"]),
         "time": t,
-        "best": min(float(r["val_loss"]) for r in rows),
+        "best": min(float(r["val_loss"]) + epc_weight * _epc(r) for r in rows),
     }
+
+
+def _epc(row: dict) -> float:
+    x = float(row.get("val_epc_loss") or "nan")
+    return 0.0 if math.isnan(x) else x
 
 
 def parse_deadline(text: str, now: datetime | None = None) -> datetime:
@@ -151,6 +160,24 @@ def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
     return res
 
 
+@torch.no_grad()
+def evaluate_epc(model, ds, floor: float) -> float:
+    """Mean epc_loss over the EPC dataset, every mode, Fermi-surface sums over the whole mesh."""
+    from gpuq.epc import lambda_estimate
+    from gpuq.epc_data import epc_loss
+
+    model.eval()
+    losses = []
+    for item in ds.loader(workers=0, shuffle=False):
+        try:
+            lam = lambda_estimate(model, item)["lambda"]
+        except (torch.linalg.LinAlgError, ValueError):
+            continue
+        losses.append(float(epc_loss(lam, item["lam_dft"], item["groups"], floor)))
+    model.train()
+    return float(np.mean(losses)) if losses else float("nan")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", default="data/bands.parquet")
@@ -224,6 +251,58 @@ def main():
         help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
     )
     p.add_argument(
+        "--epc-weight",
+        type=float,
+        default=0.0,
+        help="weight of the electron-phonon coupling loss (0: bands only). Every --epc-every "
+        "steps, one (calculation, q) of --epc-data adds epc-weight x its loss on lambda_qnu",
+    )
+    p.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
+    p.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
+    p.add_argument(
+        "--epc-groups",
+        type=int,
+        default=2,
+        help="groups of degenerate modes per EPC term (a random subset; each costs two "
+        "forward-mode passes per mode)",
+    )
+    p.add_argument(
+        "--epc-k",
+        type=int,
+        default=32,
+        help="k-points per EPC term's Fermi-surface sum, drawn by their DOS at E_F",
+    )
+    p.add_argument(
+        "--epc-smearing",
+        type=float,
+        default=0.272,
+        help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
+    )
+    p.add_argument(
+        "--epc-k-spacing",
+        type=float,
+        default=0.2,
+        help="k-mesh spacing (1/Angstrom, 2 pi included) for the TB Fermi level and DOS",
+    )
+    p.add_argument(
+        "--epc-max-sc-atoms",
+        type=int,
+        default=48,
+        help="leave out q-points whose commensurate supercell has more atoms",
+    )
+    p.add_argument(
+        "--epc-floor",
+        type=float,
+        default=0.01,
+        help="EPC loss: Huber on log(floor + lambda) of each group of degenerate modes",
+    )
+    p.add_argument(
+        "--epc-val",
+        type=int,
+        default=50,
+        help="validation (calculation, q) items for val_epc_loss (whole mesh, every mode)",
+    )
+    p.add_argument(
         "--resume",
         default=None,
         help="checkpoint to initialise from (weights only: the optimiser and the warm-up + cosine "
@@ -249,7 +328,7 @@ def main():
     # --append: carry the earlier cycles' counters on (offsets added to everything logged)
     step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
     if a.append:
-        prev = previous_run(a.out)
+        prev = previous_run(a.out, a.epc_weight)
         step0, epoch0, time0, best0 = prev["step"], prev["epoch"], prev["time"], prev["best"]
         a.resume = a.resume or os.path.join(a.out, "last.pt")
         shutil.copy(a.resume, os.path.join(a.out, f"last_step{step0}.pt"))  # keep each cycle's end
@@ -281,6 +360,37 @@ def main():
     )
     val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
     print(f"Batches/epoch: {len(train_dl)}")
+
+    epc_on = a.epc_weight > 0
+    if epc_on:
+        from gpuq.epc import lambda_estimate
+        from gpuq.epc_data import EpcDataset, epc_loss, sample_groups
+
+        epc_args = dict(
+            basis=model.element_basis,
+            neighbors=cfg.neighbors,
+            smearing_ev=a.epc_smearing,
+            k_spacing=a.epc_k_spacing,
+            max_sc_atoms=a.epc_max_sc_atoms,
+            exclude_z=exclude,
+        )
+        epc_train = EpcDataset(a.epc_data, "train", **epc_args)
+        epc_val = EpcDataset(a.epc_data, "val", limit=a.epc_val, **epc_args)
+        print(f"EPC: {len(epc_train)} train / {len(epc_val)} val (calculation, q) items")
+        epc_iter = iter(epc_train.loader(workers=min(a.workers, 2), seed=a.seed))
+        epc_rng = np.random.default_rng(a.seed)
+        epc_gen = torch.Generator().manual_seed(a.seed)
+
+    def epc_term():
+        """One (calculation, q)'s EPC loss on some of its modes; None if it fails."""
+        item = next(epc_iter)
+        modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
+        try:
+            lam = lambda_estimate(model, item, a.epc_k, epc_gen, modes)["lambda"]
+        except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
+            return None
+        loss = epc_loss(lam, item["lam_dft"][modes], groups, a.epc_floor)
+        return loss if torch.isfinite(loss) else None
 
     if a.loss == "band":
         loss_fn = BandMatchedLoss(
@@ -321,10 +431,11 @@ def main():
 
     def log_batch(n_structures, is_training, out, lr):
         vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
+        epc = float(out.get("epc_loss", float("nan")))
         batch_log.write(
             f"{n_structures},{int(is_training)},"
             + ",".join(f"{v:.6g}" for v in vals)
-            + f",{lr:.4g},{time0 + time.time() - t0:.2f}\n"
+            + f",{lr:.4g},{epc:.6g},{time0 + time.time() - t0:.2f}\n"
         )
 
     log_path = os.path.join(a.out, "log.csv")
@@ -345,8 +456,8 @@ def main():
             os.path.join(a.out, name),
         )
 
-    run_loss = run_w1 = 0.0
-    run_n = n_skipped = 0
+    run_loss = run_w1 = run_epc = 0.0
+    run_n = n_skipped = run_epc_n = 0
     run_shifted = 0.0
     # throughput in training structures per second, excluding time spent validating:
     # win_* since the last progress line, csv_* since the last log.csv row
@@ -368,6 +479,11 @@ def main():
                     gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
                     out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
                     run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
+                if epc_on and step % a.epc_every == 0:
+                    epc = epc_term()
+                    if epc is not None:
+                        out["loss"] = out["loss"] + a.epc_weight * epc
+                        out["epc_loss"] = epc.detach()
             except torch.linalg.LinAlgError:
                 n_skipped += 1
                 continue
@@ -383,6 +499,9 @@ def main():
             run_loss += out["loss"].item()
             run_w1 += float(out["w1"].mean())
             run_n += 1
+            if "epc_loss" in out:
+                run_epc += float(out["epc_loss"])
+                run_epc_n += 1
             win_structs += len(batch["n_atoms"])
             bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
             out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
@@ -402,6 +521,7 @@ def main():
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
                     f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
                     + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
+                    + (f" epc {run_epc / max(run_epc_n, 1):.4f}" if epc_on else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
                 )
@@ -415,14 +535,20 @@ def main():
                     count_offset=a.band_offset == "count",
                 )
                 n_val = len(val_ds) if finished else len(val_sub)
+                band_val_time = time.time() - t_val
+                v["epc_loss"] = evaluate_epc(model, epc_val, a.epc_floor) if epc_on else math.nan
                 log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
                 if not finished:  # budget the full validation (+20%) before the deadline
-                    final_val_time = 1.2 * (time.time() - t_val) * len(val_ds) / len(val_sub)
+                    final_val_time = 1.2 * (
+                        band_val_time * len(val_ds) / len(val_sub)
+                        + (time.time() - t_val - band_val_time)
+                    )
                 print(
                     f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
                     f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
                     f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
-                    f"(offset counted {v['counted']:.0%})",
+                    f"(offset counted {v['counted']:.0%})"
+                    + (f" epc {v['epc_loss']:.4f}" if epc_on else ""),
                     flush=True,
                 )
                 log.writerow(
@@ -439,16 +565,18 @@ def main():
                         f"{csv_structs / max(csv_time, 1e-9):.1f}",
                         f"{v['band_mae']:.5f}",
                         f"{v['band_rmse']:.5f}",
+                        f"{v['epc_loss']:.5f}",
                     ]
                 )
                 log_file.flush()
-                run_loss = run_w1 = run_shifted = 0.0
-                run_n = csv_structs = 0
+                run_loss = run_w1 = run_shifted = run_epc = 0.0
+                run_n = csv_structs = run_epc_n = 0
                 csv_time = 0.0
                 win_t0 = time.time()  # don't count the validation pass
                 save("last.pt", {"val": v})
-                if v["loss"] < best:
-                    best = v["loss"]
+                total_val = v["loss"] + (a.epc_weight * v["epc_loss"] if epc_on else 0.0)
+                if total_val < best:
+                    best = total_val
                     save("best.pt", {"val": v})
             if finished:
                 break

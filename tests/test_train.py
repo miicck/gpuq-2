@@ -42,13 +42,19 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--loss", "band", "--band-taper", "0"],
         ["--loss", "band", "--band-offset", "search"],
         ["--seed", "3"],
+        ["--overlap", "True", "--epc-weight", "1", "--epc-every", "1"],
     ],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     from gpuq import evaluate, train
+    from tests.test_epc_data import write_epc
 
     data = tmp_path / "bands.parquet"
     write_tiny_dataset(data)
+    if "--epc-weight" in extra:
+        write_epc(tmp_path / "epc.parquet")
+        extra = extra + ["--epc-data", str(tmp_path / "epc.parquet"), "--epc-k-spacing", "1.5"]
+        extra += ["--epc-val", "2", "--epc-k", "4"]
     out = tmp_path / "run"
     monkeypatch.setattr(
         sys,
@@ -94,6 +100,11 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     assert all(int(r["structures"]) > 0 and float(r["w1"]) >= 0 for r in batches)
     assert all(float(r["band_mae"]) >= 0 for r in batches)
     assert (out / "best.pt").exists() and (out / "last.pt").exists()
+    if "--epc-weight" in extra:  # an EPC term every step, and EPC validation
+        assert all(float(r["epc_loss"]) >= 0 for r in batches)
+        assert all(float(r["val_epc_loss"]) >= 0 for r in rows)
+    else:
+        assert all(np.isnan(float(r["epc_loss"])) for r in batches)
 
     monkeypatch.setattr(
         sys,

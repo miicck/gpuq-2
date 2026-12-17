@@ -80,7 +80,22 @@ def test_reader_reads_band_columns_and_fills_nan_for_old_logs(tmp_path):
     old.write_text(HEADER + "10,1,2.0,1.0,3.0,1e-4,1.0\n")
     r = BatchLogReader(str(old))
     assert r.read()
-    assert np.isnan(r.curve(True, "band_mae")[1]).all()
+    assert len(r.curve(True, "band_mae")[1]) == 0  # nothing to draw
+
+
+def test_reader_skips_steps_without_an_epc_term(tmp_path):
+    path = tmp_path / "b.csv"
+    path.write_text(
+        "structures,is_training,loss,w1,w1_fermi,band_mae,band_rmse,lr,epc_loss,time\n"
+        "10,1,2.0,1.0,3.0,0.5,0.7,1e-4,0.3,1.0\n"
+        "10,1,2.0,1.0,3.0,0.5,0.7,1e-4,nan,2.0\n"
+        "10,1,2.0,1.0,3.0,0.5,0.7,1e-4,0.2,3.0\n"
+    )
+    r = BatchLogReader(str(path))
+    assert r.read()
+    x, y = r.curve(True, "epc_loss")
+    assert x.tolist() == [10, 30] and y.tolist() == [0.3, 0.2]
+    assert len(r.curve(True, "loss")[1]) == 3
 
 
 def test_view_is_kept_on_refresh_without_autoscale(tmp_path, monkeypatch):
