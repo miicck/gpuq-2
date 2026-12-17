@@ -55,10 +55,17 @@ uv run gpuq-plot-training runs/my-run
   cycle as one curve. Each cycle's final checkpoint is kept as `last_step<N>.pt`, and
   `best.pt` is only replaced by a better validation loss. Vary `--seed` per cycle for a fresh
   batch order.
-- **GPU memory:** capped at 35% of the GPU (`--gpu-mem-fraction`). `--max-cost` (default 3e7)
-  limits batch size: k-points x (structures x orbitals^2 + orbital pairs over bonds), padded to
-  the batch's largest. Batches group structures of similar orbital count; the model above peaks
-  at about 3.5 GiB.
+- **GPU memory and batch size:** batches are sized to fill `--gpu-mem-fraction` of the GPU
+  (default 35%, also a hard cap), so more memory means larger batches. Each batch's peak is
+  predicted from size features (structures, atoms, bonds, Bloch terms, assembled matrices,
+  bands, and the eigensolve per power-of-two band of matrix size), by a model fitted to the
+  measured peak of every batch during the run (`gpuq.batching`). Batches start as single
+  structures and grow as they are measured, never more than 2x past anything measured, to
+  about 90% of the cap less a margin for the fit's recent errors. Validation and `gpuq-eval`
+  learn their own model (no gradients, so larger batches). A training batch that runs out of
+  memory is skipped; an evaluation batch is split and re-run. Batches still group structures
+  of similar orbital count. Progress lines show structures per batch, the last peak and the
+  margin. Training progress counts structures, not steps, but `--warmup` is in steps.
 - **Outputs:** the run directory gets `best.pt`, `last.pt` and `log.csv`. The log includes
   validation W1 and training throughput (`train_sps`). Progress goes to stdout.
 - **Long runs:** to keep training after the terminal closes, wrap the command:
