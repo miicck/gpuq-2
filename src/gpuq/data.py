@@ -412,7 +412,9 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
         self.pool, self.seed = pool, seed
         self.epoch = 0
 
-    def _batches(self, rng: np.random.Generator) -> list[list[int]]:
+    def __iter__(self):
+        rng = np.random.default_rng((self.seed, self.epoch))
+        self.epoch += 1
         order = rng.permutation(len(self.n_orb)) if self.shuffle else np.arange(len(self.n_orb))
         chunk = self.pool * self.batch_size
         batches = []
@@ -424,12 +426,7 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
             ]
         if self.shuffle:
             batches = [batches[i] for i in rng.permutation(len(batches))]
-        return batches
-
-    def __iter__(self):
-        rng = np.random.default_rng((self.seed, self.epoch))
-        self.epoch += 1
-        yield from self._batches(rng)
+        yield from batches
 
     def __len__(self) -> int:
         return -(-len(self.n_orb) // self.batch_size)

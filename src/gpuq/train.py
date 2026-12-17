@@ -280,7 +280,7 @@ def main():
         a.data, "val", limit=a.val_structures, exclude_z=exclude, max_k=a.max_k, resample_k=False
     )
     val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
-    print(f"Batches/epoch: {len(train_dl)} (~{len(train_ds) / len(train_dl):.1f} structures each)")
+    print(f"Batches/epoch: {len(train_dl)}")
 
     if a.loss == "band":
         loss_fn = BandMatchedLoss(

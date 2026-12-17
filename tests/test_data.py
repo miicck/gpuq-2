@@ -75,7 +75,7 @@ def test_size_bucket_sampler_covers_everything_once_in_fixed_size_batches():
     for batches in epochs:
         assert sorted(np.concatenate(batches)) == list(range(2000))
         assert len(batches) == len(s)
-        assert sum(len(b) != 32 for b in batches) <= -(-2000 // (32 * 50))  # one short per pool
+        assert sum(len(b) != 32 for b in batches) == 1  # only the last pool's remainder
 
 
 def test_band_dataset_can_exclude_elements(tmp_path):
