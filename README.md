@@ -140,6 +140,47 @@ band data, so no structure the model was fitted to is used. In the epcdata colum
 eigenvectors are displacement patterns and its q-points are in a different order from the
 lambdas'; `epc_record` matches them by q.
 
+### Training on λ_qν
+
+`gpuq-train --epc-weight W` fits λ_qν alongside the bands. Build the targets first (about 5 min):
+
+```bash
+uv run gpuq-prepare-epc                  # writes data/epc.parquet (DFT phonons and λ_qν)
+uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
+```
+
+Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
+batch's. The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
+`--epc-smearing` (default 0.272 eV). The loss is a Huber loss on log(`--epc-floor` + λ) (floor
+default 0.01) per group of degenerate modes. It is relative where λ is well above the floor,
+absolute below, and it doesn't depend on the basis chosen within a degenerate subspace. To keep
+each step cheap:
+
+- only `--epc-groups` random groups of modes (default 2) are computed, so the forward-mode
+  passes for ∂H/∂u go along those modes only, vectorised and checkpointed;
+- the Fermi-surface sum uses `--epc-k` k-points (default 32), drawn by their DOS at E_F and
+  reweighted, so the estimate is unbiased;
+- E_F and N_F come from the whole mesh (`--epc-k-spacing`, default 0.2 Å⁻¹);
+- q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
+
+This costs about 0.65 s per term on an RTX 5090, against about 0.08 s for a band step of 32
+structures. A term's gradient norm is typically 2–50, well above the band loss's and `--clip`
+(1), so with W = 1 a step with an EPC term is mostly that term's. In a 10-minute fine-tune of a
+band-trained model with a term every step, the band loss held and val_epc_loss did not yet
+improve. Fitting a few items alone does work (their losses fall 2–100x in 60 steps). W and
+`--epc-every` are not tuned yet.
+
+The whole λ is differentiated: through ∂H/∂u (reverse-mode through the forward-mode passes),
+the eigenvectors, the DOS, and the self-consistent E_F (by its implicit derivative at a fixed
+electron count). The sum Σ_mn |g_mn|² δ(ε_m) δ(ε_n) is computed as Tr[A P_k A† P_k+q], with
+smeared projectors P = Σ_n δ(ε_n − E_F)|n⟩⟨n|, whose gradient (divided differences of δ between
+bands) stays finite at degenerate bands, where eigenvector gradients diverge.
+
+Validation adds `val_epc_loss` (over `--epc-val` fixed validation items, default 50, with every
+mode and the whole mesh) to `log.csv`, and `epc_loss` to `batches.csv` (NaN on steps without an
+EPC term). `best.pt` is chosen by val loss + W × val_epc_loss. The EPC split is the band data's,
+per unique structure.
+
 ## Tests
 
 ```bash
