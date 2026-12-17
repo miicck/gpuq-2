@@ -16,6 +16,7 @@ import polars as pl
 import torch
 from tqdm import tqdm
 
+from gpuq.batching import CostCap, SizeBucketBatchSampler, StructureSizes
 from gpuq.orbitals import ElementBasis
 
 # epcdata's xml eigenvalues and Fermi energies are in Rydberg (check: elemental Al's occupied
@@ -401,70 +402,13 @@ class Collate:
         return collate(samples, self.neighbors)
 
 
-class SizeBucketBatchSampler(torch.utils.data.Sampler):
-    """
-    Batches of similarly-sized structures, each capped in padded cost.
-
-    A batch's matrices are padded to its largest orbital count (N), and its Bloch sums to its
-    largest k-mesh (K). The dominant tensors are the assembled matrices, S * K * N^2 elements,
-    and the per-bond Bloch terms, K * sum(orbital pairs over bonds), so
-    cost = K * (S * N^2 + sum(pairs)). Structures are shuffled, sorted by size within pools of
-    `pool` batches so that batch-mates are alike, then packed greedily under `max_cost`.
-    """
-
-    def __init__(
-        self,
-        n_orb: np.ndarray,
-        n_k: np.ndarray,
-        n_pairs: np.ndarray,
-        max_cost: float,
-        max_batch: int = 64,
-        shuffle: bool = True,
-        pool: int = 50,
-        seed: int = 0,
-    ):
-        self.n_orb, self.n_k = np.asarray(n_orb), np.asarray(n_k)
-        self.n_pairs = np.asarray(n_pairs, dtype=np.float64)
-        self.max_cost, self.max_batch, self.shuffle = max_cost, max_batch, shuffle
-        self.pool, self.seed = pool, seed
-        self.epoch = 0
-        self._len = len(self._batches(np.random.default_rng(seed)))
-
-    @staticmethod
-    def cost(n_structs: int, k_max: int, n_max: int, pairs: float) -> float:
-        return k_max * (n_structs * n_max * n_max + pairs)
-
-    def _batches(self, rng: np.random.Generator) -> list[list[int]]:
-        order = rng.permutation(len(self.n_orb)) if self.shuffle else np.arange(len(self.n_orb))
-        chunk = self.pool * self.max_batch
-        batches = []
-        for c in range(0, len(order), chunk):
-            idx = order[c : c + chunk]
-            idx = idx[np.lexsort((self.n_k[idx], self.n_orb[idx]))]
-            cur, k_max, n_max, pairs = [], 0, 0, 0.0
-            for i in idx:
-                k, n = max(k_max, self.n_k[i]), max(n_max, self.n_orb[i])
-                b = pairs + self.n_pairs[i]
-                if cur and (
-                    len(cur) >= self.max_batch or self.cost(len(cur) + 1, k, n, b) > self.max_cost
-                ):
-                    batches.append(cur)
-                    cur, k, n, b = [], self.n_k[i], self.n_orb[i], self.n_pairs[i]
-                cur.append(int(i))
-                k_max, n_max, pairs = k, n, b
-            if cur:
-                batches.append(cur)
-        if self.shuffle:
-            batches = [batches[i] for i in rng.permutation(len(batches))]
-        return batches
-
-    def __iter__(self):
-        rng = np.random.default_rng((self.seed, self.epoch))
-        self.epoch += 1
-        yield from self._batches(rng)
-
-    def __len__(self) -> int:
-        return self._len
+def structure_sizes(ds: BandDataset, neighbors: NeighborConfig, basis: ElementBasis):
+    """Per-structure sizes of `ds` for batch features (see gpuq.batching)."""
+    n_orb = ds.orbital_counts(basis)
+    n_bonds = ds.edge_estimate(neighbors)
+    # orbital pairs over bonds: bonds x (mean orbitals per atom)^2
+    n_pairs = n_bonds * (n_orb / ds.n_atoms) ** 2
+    return StructureSizes(n_orb, ds.n_k_used, n_pairs, ds.n_atoms, n_bonds, ds.nb)
 
 
 def make_loader(
@@ -477,11 +421,8 @@ def make_loader(
     workers: int = 8,
     seed: int = 0,
 ) -> torch.utils.data.DataLoader:
-    n_orb = ds.orbital_counts(basis)
-    # orbital pairs over bonds: bonds x (mean orbitals per atom)^2
-    n_pairs = ds.edge_estimate(neighbors) * (n_orb / ds.n_atoms) ** 2
     sampler = SizeBucketBatchSampler(
-        n_orb, ds.n_k_used, n_pairs, max_cost, max_batch, shuffle, seed=seed
+        structure_sizes(ds, neighbors, basis), CostCap(max_cost), max_batch, shuffle, seed=seed
     )
     return torch.utils.data.DataLoader(
         ds,

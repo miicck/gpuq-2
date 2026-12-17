@@ -63,24 +63,63 @@ def test_process_row_converts_units_and_keeps_every_band():
     assert process_row(row, e_hi=4.0)["n_electrons"] == -1
 
 
-def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
-    from gpuq.data import SizeBucketBatchSampler
+def _random_sizes(n=2000, seed=0):
+    from gpuq.batching import StructureSizes
 
-    rng = np.random.default_rng(0)
-    n_orb = rng.integers(1, 300, size=2000)
-    n_k = rng.integers(1, 300, size=2000)
-    n_pairs = n_orb * rng.uniform(100, 2000, size=2000)  # dense cells have many more bonds
-    s = SizeBucketBatchSampler(n_orb, n_k, n_pairs, max_cost=1e8, max_batch=32)
+    rng = np.random.default_rng(seed)
+    n_atoms = rng.integers(1, 60, size=n)
+    n_orb = n_atoms * rng.integers(1, 10, size=n)
+    n_bonds = n_atoms * rng.uniform(10, 40, size=n)
+    n_pairs = n_bonds * (n_orb / n_atoms) ** 2
+    n_k = rng.integers(1, 300, size=n)
+    return StructureSizes(n_orb, n_k, n_pairs, n_atoms, n_bonds, rng.integers(5, 100, size=n))
+
+
+def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
+    from gpuq.batching import CostCap, SizeBucketBatchSampler
+
+    sz = _random_sizes()
+    s = SizeBucketBatchSampler(sz, CostCap(1e8), max_batch=32)
     for _ in range(2):  # two epochs, differently shuffled
         batches = list(s)
         flat = np.concatenate(batches)
-        assert sorted(flat) == list(range(2000))
+        assert sorted(flat) == list(range(len(sz)))
         for b in batches:
             assert len(b) <= 32
             if len(b) > 1:
-                cost = s.cost(len(b), n_k[b].max(), n_orb[b].max(), n_pairs[b].sum())
-                assert cost <= 1e8
+                k, n = sz.n_k[b].max(), sz.n_orb[b].max()
+                assert k * (len(b) * n * n + sz.n_pairs[b].sum()) <= 1e8  # the old cost cap
     assert abs(len(batches) - len(s)) <= 0.05 * len(s)
+
+
+def test_batch_features_use_sums_and_padded_maxima():
+    from gpuq.batching import FEATURES, StructureSizes, batch_features
+
+    sz = StructureSizes(
+        n_orb=[4, 9], n_k=[10, 3], n_pairs=[50, 200], n_atoms=[1, 2], n_bonds=[5, 8], n_bands=[6, 20]
+    )
+    f = dict(zip(FEATURES, batch_features(sz, [0, 1])))
+    assert f == {
+        "structures": 2,
+        "atoms": 3,
+        "bonds": 13,
+        "bloch": 10 * 250,
+        "assembly": 2 * 10 * 81,
+        "eigh_n2": 13 * 81,
+        "eigh_n3": 13 * 729,
+        "bands": 2 * 10 * 20,
+    }
+
+
+def test_sampler_follows_predictor_changes_from_the_next_batch():
+    from gpuq.batching import CostCap, SizeBucketBatchSampler
+
+    cap = CostCap(1e8)
+    s = SizeBucketBatchSampler(_random_sizes(), cap, max_batch=1000)
+    it = iter(s)
+    assert len(next(it)) > 1
+    cap.limit = 0.0  # from now on every structure gets a batch of its own
+    assert all(len(b) == 1 for b in it)
 
 
 def test_band_dataset_can_exclude_elements(tmp_path):
