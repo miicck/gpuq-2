@@ -27,6 +27,7 @@ gpuq-prepare = "gpuq.prepare:main"
 gpuq-train = "gpuq.train:main"
 gpuq-eval = "gpuq.evaluate:main"
 gpuq-plot-training = "gpuq.plot_training:main"
+gpuq-epc = "gpuq.epc_compare:main"
 
 [dependency-groups]
 dev = ["pytest", "ruff"]

@@ -107,3 +107,274 @@ def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
         "smearings": smear,
         "lambda_smearing": None if ls is None else np.asarray(ls, dtype=np.float64),
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------------------------
+
+
+def k_mesh(lattice: np.ndarray, spacing: float) -> tuple[int, int, int]:
+    """Uniform mesh with at most `spacing` (1/Angstrom, 2 pi included) between k-points."""
+    b = 2 * np.pi * np.linalg.inv(lattice).T
+    return tuple(int(max(1, np.ceil(np.linalg.norm(bi) / spacing))) for bi in b)
+
+
+def load_records(
+    bands_path: str,
+    split: str,
+    limit: int | None,
+    max_atoms: int,
+    exclude_z: frozenset[int] | None,
+    seed: int = 0,
+) -> list[dict]:
+    """
+    EPC records of the structures in `split` of the band data (its split is per unique
+    structure, so no structure the model was fitted to leaks in through another calculation).
+    """
+    import polars as pl
+    from epcdata.paths import load_local_dataset_lazy
+
+    primary = load_local_dataset_lazy()
+    split_structs = (
+        pl.scan_parquet(bands_path)
+        .filter(pl.col("split") == split)
+        .select("id")
+        .join(primary.select("id", "unique structure index"), on="id")
+        .select("unique structure index")
+    )
+    lf = (
+        primary.select(EPC_COLUMNS)
+        .filter(
+            pl.col("q point lambdas").is_not_null()
+            & pl.col("matdyn eigenvectors real").is_not_null()
+            & pl.col("atomic numbers").list.len().is_between(1, max_atoms)
+        )
+        .join(split_structs, on="unique structure index", how="semi")
+    )
+    if exclude_z:
+        lf = lf.filter(
+            ~pl.col("atomic numbers").list.eval(pl.element().is_in(list(exclude_z))).list.any()
+        )
+    df = lf.collect()
+    df = df.sample(fraction=1.0, shuffle=True, seed=seed)  # random, not date, order
+    out = []
+    for row in df.iter_rows(named=True):
+        rec = epc_record(row)
+        if rec is not None:
+            out.append(rec)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
+def degenerate_groups(freqs: np.ndarray, tol: float = 1.0) -> np.ndarray:
+    """Label (n_modes,) of each mode's group of (near-)degenerate frequencies (cm^-1)."""
+    order = np.argsort(freqs)
+    labels = np.empty(len(freqs), dtype=np.int64)
+    g = 0
+    for a, i in enumerate(order):
+        if a > 0 and freqs[i] - freqs[order[a - 1]] > tol:
+            g += 1
+        labels[i] = g
+    return labels
+
+
+def compare_record(model, rec: dict, smearing_index: int, k_spacing: float, e_fermi: float):
+    """Rows (one per q, mode) of DFT and TB lambda_{q nu} for one calculation."""
+    from gpuq.epc import RY_EV, epc_lambda
+
+    sigma = rec["smearings"][smearing_index] * RY_EV
+    mesh = k_mesh(rec["lattice"], k_spacing)
+    rows = []
+    for iq, q in enumerate(rec["q"]):
+        out = epc_lambda(
+            model,
+            rec["frac"],
+            rec["lattice"],
+            rec["z"],
+            q,
+            rec["freqs"][iq],
+            rec["modes"][iq],
+            mesh=mesh,
+            sigma=sigma,
+            e_fermi=e_fermi,
+        )
+        groups = degenerate_groups(rec["freqs"][iq])
+        for nu in range(len(rec["freqs"][iq])):
+            rows.append(
+                {
+                    "id": rec["id"],
+                    "q_index": iq,
+                    "q": q.tolist(),
+                    "q_weight": np.nan if rec["weights"] is None else rec["weights"][iq],
+                    "mode": nu,
+                    "group": int(groups[nu]),
+                    "freq_cm": rec["freqs"][iq, nu],
+                    "lambda_dft": rec["lam"][iq, smearing_index, nu],
+                    "lambda_tb": out["lambda"][nu],
+                    "dos_tb": out["dos"],
+                }
+            )
+    return rows
+
+
+def summarize(df, min_freq_cm: float = 20.0) -> tuple[dict, object, object]:
+    """
+    Agreement of TB with DFT: per q and group of degenerate modes (whose individual lambdas
+    depend on the arbitrary basis of the degenerate subspace), and per structure,
+    sum_q w_q sum_nu lambda_{q nu}. Modes below min_freq_cm are left out (QE neglects them, or
+    they are imaginary, where QE's lambda is negative); structures with imaginary modes beyond
+    -min_freq_cm (dynamically unstable) are left out of the per-structure comparison.
+    """
+    import polars as pl
+    from scipy.stats import spearmanr
+
+    stable = df.group_by("id").agg((pl.col("freq_cm").min() > -min_freq_cm).alias("stable"))
+    real = df.filter(pl.col("freq_cm") > min_freq_cm)
+    groups = real.group_by("id", "q_index", "group").agg(
+        pl.col("lambda_dft").sum(), pl.col("lambda_tb").sum(), pl.col("freq_cm").mean()
+    )
+    totals = (
+        real.filter(pl.col("q_weight").is_not_nan())
+        .group_by("id")
+        .agg(
+            (pl.col("q_weight") * pl.col("lambda_dft")).sum().alias("lambda_dft"),
+            (pl.col("q_weight") * pl.col("lambda_tb")).sum().alias("lambda_tb"),
+        )
+        .join(stable, on="id")
+        .filter(pl.col("stable"))
+    )
+
+    def stats(t):
+        if len(t) < 2:
+            return {"n": len(t)}
+        x, y = t["lambda_dft"].to_numpy(), t["lambda_tb"].to_numpy()
+        eps = 1e-3
+        lr = np.log10((y + eps) / (x + eps))
+        return {
+            "n": len(t),
+            "spearman": float(spearmanr(x, y).statistic),
+            "mae": float(np.abs(y - x).mean()),
+            "mean_dft": float(x.mean()),
+            "mean_tb": float(y.mean()),
+            "median_abs_log10_ratio": float(np.median(np.abs(lr))),
+            "median_log10_ratio": float(np.median(lr)),
+        }
+
+    return {"mode_groups": stats(groups), "structures": stats(totals)}, groups, totals
+
+
+def plot_comparison(groups, totals, path: str) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4.6))
+    for ax, t, title in [
+        (axes[0], groups, "per q, degenerate mode group"),
+        (axes[1], totals, "per structure (sum_q w_q sum_nu)"),
+    ]:
+        x, y = t["lambda_dft"].to_numpy(), t["lambda_tb"].to_numpy()
+        eps = 1e-4
+        ax.scatter(x + eps, y + eps, s=6, alpha=0.5)
+        if len(x):
+            lo = max(eps, min((x + eps).min(), (y + eps).min()))
+            hi = max((x + eps).max(), (y + eps).max())
+            ax.plot([lo, hi], [lo, hi], "k--", lw=0.8)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlabel("DFT lambda")
+        ax.set_ylabel("TB lambda")
+        ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def main():
+    import argparse
+    import json
+    import os
+
+    import polars as pl
+    import torch
+    from tqdm import tqdm
+
+    from gpuq.data import F_BLOCK
+    from gpuq.train import load_checkpoint, setup_device
+
+    p = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    p.add_argument("checkpoint")
+    p.add_argument("--data", default="data/bands.parquet", help="band data (for its split)")
+    p.add_argument("--split", default="test")
+    p.add_argument("--limit", type=int, default=20, help="calculations to compare")
+    p.add_argument("--max-atoms", type=int, default=16)
+    p.add_argument(
+        "--smearing-index",
+        type=int,
+        default=3,
+        help="which of the stored double-delta smearings to compare at (0.005 Ry steps from "
+        "0.005; default 3, 0.02 Ry); the TB Fermi-surface sum uses the same width",
+    )
+    p.add_argument(
+        "--k-spacing",
+        type=float,
+        default=0.15,
+        help="TB k-mesh spacing for the Fermi-surface sum (1/Angstrom, 2 pi included)",
+    )
+    p.add_argument(
+        "--e-fermi",
+        type=float,
+        default=0.0,
+        help="TB Fermi level, eV relative to the DFT one (the model's energy zero)",
+    )
+    p.add_argument("--float32", action="store_true", help="run the model in float32")
+    p.add_argument("--out", default=None, help="default: <checkpoint dir>/epc")
+    p.add_argument("--seed", type=int, default=0, help="which calculations --limit picks")
+    a = p.parse_args()
+
+    device = setup_device()
+    model, ck = load_checkpoint(a.checkpoint, device)
+    model.eval()
+    if not a.float32:
+        model = model.double()
+    args = ck["args"]
+    out = a.out or os.path.join(os.path.dirname(a.checkpoint), "epc")
+    os.makedirs(out, exist_ok=True)
+
+    recs = load_records(
+        a.data,
+        a.split,
+        a.limit,
+        a.max_atoms,
+        F_BLOCK if args.get("exclude_f_block") else None,
+        a.seed,
+    )
+    print(f"{len(recs)} calculations")
+    rows = []
+    for rec in tqdm(recs, desc="EPC", unit="calc"):
+        rows += compare_record(model, rec, a.smearing_index, a.k_spacing, a.e_fermi)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    df = pl.DataFrame(rows)
+    df.write_parquet(os.path.join(out, "lambda_qnu.parquet"))
+    metrics, groups, totals = summarize(df)
+    metrics.update(
+        {
+            "split": a.split,
+            "smearing_ry": float(recs[0]["smearings"][a.smearing_index]) if recs else None,
+            "k_spacing": a.k_spacing,
+            "e_fermi": a.e_fermi,
+        }
+    )
+    print(json.dumps(metrics, indent=2))
+    with open(os.path.join(out, "metrics.json"), "w") as f:
+        json.dump(metrics, f, indent=2)
+    plot_comparison(groups, totals, os.path.join(out, "lambda.png"))
+    print(f"Wrote {out}")
+
+
+if __name__ == "__main__":
+    main()

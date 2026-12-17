@@ -69,3 +69,38 @@ def test_epc_record_drops_unmatched_q():
     row["matdyn q points"] = mq.tolist()
     rec = epc_record(row)
     assert len(rec["q"]) == 3 and rec["weights"] is None
+
+
+def test_degenerate_groups():
+    from gpuq.epc_compare import degenerate_groups
+
+    labels = degenerate_groups(np.array([300.0, 100.0, 100.4, 300.5, 200.0]))
+    assert labels.tolist() == [2, 0, 0, 2, 1]
+
+
+def test_summarize_sums_degenerate_modes_and_drops_unstable_structures():
+    import polars as pl
+
+    from gpuq.epc_compare import summarize
+
+    rows = []
+    for id_, freqs, w in [("a", [100.0, 100.0, 300.0], 1.0), ("b", [-50.0, 150.0, 200.0], 1.0)]:
+        for nu, f in enumerate(freqs):
+            rows.append(
+                dict(
+                    id=id_,
+                    q_index=0,
+                    q_weight=w,
+                    mode=nu,
+                    freq_cm=f,
+                    group=[0, 0, 1][nu] if id_ == "a" else nu,
+                    lambda_dft=0.1 * (nu + 1),
+                    lambda_tb=0.2 * (nu + 1),
+                )
+            )
+    metrics, groups, totals = summarize(pl.DataFrame(rows))
+    a = groups.filter(pl.col("id") == "a").sort("group")
+    np.testing.assert_allclose(a["lambda_dft"].to_numpy(), [0.3, 0.3])
+    assert len(groups.filter(pl.col("id") == "b")) == 2  # the imaginary mode is left out
+    assert totals["id"].to_list() == ["a"]  # b is unstable
+    np.testing.assert_allclose(totals["lambda_tb"].to_numpy(), [1.2])

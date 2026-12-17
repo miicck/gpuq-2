@@ -271,6 +271,7 @@ def epc_lambda(
     sigma: float = 0.02 * RY_EV,
     e_fermi: float = 0.0,
     masses: np.ndarray | None = None,
+    min_freq_cm: float = 20.0,
     chunk: int = 64,
 ) -> dict:
     """
@@ -286,7 +287,9 @@ def epc_lambda(
     lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports it.
 
     q: fractional (reciprocal-lattice) coordinates, commensurate with a small supercell.
-    freqs_cm (n_modes,): frequencies in cm^-1; modes with w <= 0 get lambda = 0.
+    freqs_cm (n_modes,): frequencies in cm^-1. Modes below min_freq_cm (imaginary ones
+        included) get lambda = 0; Quantum ESPRESSO's elphsum neglects |w| < 20 cm^-1 too (and
+        reports a negative lambda for imaginary modes beyond that).
     modes (n_modes, n_atoms, 3) complex: unit dynamical-matrix eigenvectors for the phase
         convention u_{kappa}(l) = e_kappa exp(2 pi i q.l) of the atoms at `frac` as given (any
         cell; the phases are moved with the atoms when frac is wrapped into the unit cell).
@@ -309,7 +312,7 @@ def epc_lambda(
     resp = parameter_response(model, frac, lattice, z, q)
 
     w = np.asarray(freqs_cm, dtype=np.float64) * CM1_EV  # hbar w, eV
-    ok = w > 0
+    ok = w > min_freq_cm * CM1_EV
     amp = np.zeros(len(w))
     amp[ok] = np.sqrt(HBAR2_AMU_A2 / (2 * w[ok]))  # sqrt(hbar^2 / 2 hbar w), sqrt(eV) Angstrom
     # coefficient of pattern p = 3 kappa + alpha in mode nu
