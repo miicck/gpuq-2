@@ -384,6 +384,40 @@ def collate(samples: list[dict], neighbors: NeighborConfig) -> dict:
     }
 
 
+def slice_batch(batch: dict, idx) -> dict:
+    """
+    The collated batch of structures `idx` (sorted indices into batch), re-padded to their own
+    largest k-mesh and band count: what collate would give for those samples alone.
+    """
+    idx = torch.as_tensor(np.asarray(idx), dtype=torch.long)
+    S = len(batch["n_atoms"])
+    new_struct = torch.full((S,), -1, dtype=torch.long)
+    new_struct[idx] = torch.arange(len(idx))
+    atom_keep = new_struct[batch["atom_struct"]] >= 0
+    new_atom = torch.cumsum(atom_keep.long(), 0) - 1
+    edge_keep = new_struct[batch["edge_struct"]] >= 0
+    K = int(batch["n_k"][idx].max())
+    B = int((batch["eig"][idx, 0] < 500).sum(-1).max())
+    out = {
+        "ids": [batch["ids"][i] for i in idx.tolist()],
+        "z": batch["z"][atom_keep],
+        "atom_struct": new_struct[batch["atom_struct"][atom_keep]],
+        "atom_local": batch["atom_local"][atom_keep],
+        "edge_i": new_atom[batch["edge_i"][edge_keep]],
+        "edge_j": new_atom[batch["edge_j"][edge_keep]],
+        "edge_struct": new_struct[batch["edge_struct"][edge_keep]],
+        "kfrac": batch["kfrac"][idx, :K],
+        "kw": batch["kw"][idx, :K],
+        "eig": batch["eig"][idx, :K, :B],
+    }
+    for k in ("edge_n", "edge_vec", "edge_rc", "edge_canonical"):
+        out[k] = batch[k][edge_keep]
+    for k in ("n_atoms", "n_k", "e_max", "n_electrons", "n_valence"):
+        if k in batch:
+            out[k] = batch[k][idx.to(batch[k].device)]
+    return out
+
+
 def to_device(batch: dict, device) -> dict:
     return {
         k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
