@@ -9,11 +9,12 @@ import torch
 
 from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
 from gpuq.loss import WindowedBandLoss, band_matched_error
-from gpuq.train import load_checkpoint, setup_device
+from gpuq.train import load_checkpoint, make_budget, memory_meter, run_budgeted, setup_device
 
 
 @torch.no_grad()
-def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
+def per_structure_metrics(model, ds, loss_fn, device, meter, workers):
+    """Per-structure metrics, in batches sized to fill the meter's cap (see gpuq.batching)."""
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
     loader = make_loader(
@@ -21,11 +22,12 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
         model.cfg.neighbors,
         model.element_basis,
         shuffle=False,
-        max_cost=max_cost,
+        predictor=make_budget(meter),
         workers=workers,
     )
-    for batch in loader:
-        batch = to_device(batch, device)
+
+    def run(batch):
+        nonlocal ids, w1, w1f, mae, rmse
         batch["n_valence"] = model.valence_electrons(batch)
         eps = model(batch)
         out = loss_fn(eps, batch)
@@ -35,6 +37,8 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
         w1f += out["w1_fermi"].tolist()
         mae += bm["mae"].tolist()
         rmse += bm["rmse"].tolist()
+
+    run_budgeted(loader, run, device, meter)
     return np.array(ids), np.array(w1), np.array(w1f), np.array(mae), np.array(rmse)
 
 
@@ -151,8 +155,12 @@ def main():
         help="plot DFT on the band path where a DFT k-point (or a symmetry image) is within "
         "this fractional-coordinate distance of a path point",
     )
-    p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
-    p.add_argument("--max-cost", type=float, default=3e7, help="padded-size budget per batch")
+    p.add_argument(
+        "--gpu-mem-fraction",
+        type=float,
+        default=0.35,
+        help="fraction of the GPU to fill (batches sized by a memory model learned as it runs)",
+    )
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
@@ -172,7 +180,7 @@ def main():
     )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f, mae, rmse = per_structure_metrics(
-        model, ds, loss_fn, device, a.max_cost, a.workers
+        model, ds, loss_fn, device, memory_meter(device, a.gpu_mem_fraction), a.workers
     )
     metrics = {
         "split": a.split,

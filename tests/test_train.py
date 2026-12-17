@@ -75,8 +75,6 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
             "1",
             "--n-neighbors",
             "6",
-            "--max-batch",
-            "2",
             *extra,
         ],
     )
@@ -182,8 +180,6 @@ def test_append_continues_the_run_as_one_history(tmp_path, monkeypatch):
         "1",
         "--n-neighbors",
         "6",
-        "--max-batch",
-        "2",
     ]
     monkeypatch.setattr(sys, "argv", base)
     train.main()
@@ -210,3 +206,81 @@ def test_append_continues_the_run_as_one_history(tmp_path, monkeypatch):
     assert torch.load(out / "last.pt", weights_only=False)["step"] == 2 * last_step
     best = min(float(r["val_loss"]) for r in rows)
     assert abs(torch.load(out / "best.pt", weights_only=False)["val"]["loss"] - best) < 1e-4
+
+
+class FakeMeter:
+    """Stands in for GpuMemory on the CPU: every batch peaks at 1% of the cap."""
+
+    cap = 1e10
+
+    def reset(self):
+        pass
+
+    def peak(self):
+        return 1e8
+
+
+class RecordingBudget:
+    """At most `limit` structures, recording what run_budgeted reports."""
+
+    def __init__(self, limit):
+        self.limit, self.peaks, self.ooms = limit, [], []
+
+    def predict(self, features):
+        return float(features[0])
+
+    def observe(self, features, peak):
+        self.peaks.append((int(features[0]), peak))
+
+    def observe_oom(self, features):
+        self.ooms.append(int(features[0]))
+
+
+def test_run_budgeted_splits_batches_that_run_out_of_memory(tmp_path):
+    import torch
+
+    from gpuq.data import BandDataset, make_loader
+    from gpuq.model import ModelConfig, TightBindingModel
+    from gpuq.train import run_budgeted
+
+    data = tmp_path / "bands.parquet"
+    write_tiny_dataset(data, n_per_split=8)
+    ds = BandDataset(str(data), "train")
+    model = TightBindingModel(ModelConfig(hidden=16, n_layers=1))
+    budget = RecordingBudget(8)
+    loader = make_loader(
+        ds, model.cfg.neighbors, model.element_basis, False, predictor=budget, workers=0
+    )
+    seen = []
+
+    def fn(batch):
+        if len(batch["ids"]) > 2:
+            raise torch.OutOfMemoryError("too big")
+        seen.extend(batch["ids"])
+
+    run_budgeted(loader, fn, "cpu", FakeMeter())
+    assert sorted(seen) == sorted(ds.ids)  # every structure once, despite the failures
+    assert budget.ooms == [8, 4, 4]  # 8 -> 4 + 4 -> 2 + 2 + 2 + 2
+    assert [n for n, _ in budget.peaks] == [2, 2, 2, 2]
+
+
+def test_training_sizes_batches_by_measured_memory(tmp_path, monkeypatch):
+    from gpuq import train
+
+    data = tmp_path / "bands.parquet"
+    write_tiny_dataset(data, n_per_split=16)
+    out = tmp_path / "run"
+    monkeypatch.setattr(train, "memory_meter", lambda device, fraction: FakeMeter())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["gpuq-train", "--data", str(data), "--out", str(out), "--epochs", "4"]
+        + ["--workers", "0", "--eval-every", "4", "--val-structures", "4", "--warmup", "1"]
+        + ["--hidden", "16", "--n-layers", "1", "--n-neighbors", "6"],
+    )
+    train.main()
+    batches = list(csv.DictReader((out / "batches.csv").read_text().splitlines()))
+    sizes = [int(r["structures"]) for r in batches if r["is_training"] == "1"]
+    # nothing measured: single structures; every batch peaks far below the cap, so they grow
+    assert sizes[0] == 1 and max(sizes) > 4
+    assert sum(sizes) == 4 * 16

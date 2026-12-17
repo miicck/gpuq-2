@@ -75,21 +75,26 @@ def _random_sizes(n=2000, seed=0):
     return StructureSizes(n_orb, n_k, n_pairs, n_atoms, n_bonds, rng.integers(5, 100, size=n))
 
 
-def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
-    from gpuq.batching import CostCap, SizeBucketBatchSampler
+def test_size_bucket_sampler_covers_everything_once_within_the_limit():
+    from gpuq.batching import SizeBucketBatchSampler, StructureCap
 
     sz = _random_sizes()
-    s = SizeBucketBatchSampler(sz, CostCap(1e8), max_batch=32)
+    s = SizeBucketBatchSampler(sz, StructureCap(32))
     for _ in range(2):  # two epochs, differently shuffled
         batches = list(s)
         flat = np.concatenate(batches)
         assert sorted(flat) == list(range(len(sz)))
-        for b in batches:
-            assert len(b) <= 32
-            if len(b) > 1:
-                k, n = sz.n_k[b].max(), sz.n_orb[b].max()
-                assert k * (len(b) * n * n + sz.n_pairs[b].sum()) <= 1e8  # the old cost cap
+        assert all(len(b) <= 32 for b in batches)
+        assert np.mean([len(b) for b in batches]) > 25  # mostly full, given pools and segments
     assert abs(len(batches) - len(s)) <= 0.05 * len(s)
+
+
+def test_sampler_pools_and_segments_dont_cap_batch_size():
+    from gpuq.batching import SizeBucketBatchSampler, StructureCap
+
+    # they follow the running mean batch size, so batches grow geometrically to the limit
+    s = SizeBucketBatchSampler(_random_sizes(20000), StructureCap(1000), mean_batch=4.0)
+    assert max(len(b) for b in s) == 1000
 
 
 def test_batch_features_use_sums_and_padded_maxima():
@@ -117,13 +122,12 @@ def test_batch_features_use_sums_and_padded_maxima():
 
 
 def test_sampler_follows_predictor_changes_from_the_next_batch():
-    from gpuq.batching import CostCap, SizeBucketBatchSampler
+    from gpuq.batching import SizeBucketBatchSampler, StructureCap
 
-    cap = CostCap(1e8)
-    s = SizeBucketBatchSampler(_random_sizes(), cap, max_batch=1000)
-    it = iter(s)
+    cap = StructureCap(1000)
+    it = iter(SizeBucketBatchSampler(_random_sizes(), cap))
     assert len(next(it)) > 1
-    cap.limit = 0.0  # from now on every structure gets a batch of its own
+    cap.limit = 1  # from now on every structure gets a batch of its own
     assert all(len(b) == 1 for b in it)
 
 
@@ -309,7 +313,7 @@ def test_memory_budget_fills_close_to_the_cap_in_closed_loop():
     w[FEATURES.index("eigh_n1_gt128")] = 2e4
     cap = 8e9
     budget = MemoryBudget(cap)
-    s = SizeBucketBatchSampler(sz, budget, max_batch=10**6)
+    s = SizeBucketBatchSampler(sz, budget)
     fills = []
     for _ in range(3):
         for b in s:

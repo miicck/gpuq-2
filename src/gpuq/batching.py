@@ -107,15 +107,14 @@ class Predictor(Protocol):
     def predict(self, features: np.ndarray) -> float: ...
 
 
-class CostCap:
-    """Padded element count, K * (S * N^2 + pairs), capped at `max_cost`."""
+class StructureCap:
+    """At most `n` structures per batch (where memory can't be measured, e.g. on the CPU)."""
 
-    def __init__(self, max_cost: float):
-        self.limit = max_cost
-        self._w = np.array([f in ("bloch", "assembly") for f in FEATURES], dtype=np.float64)
+    def __init__(self, n: int):
+        self.limit = n
 
     def predict(self, features: np.ndarray) -> float:
-        return float(features @ self._w)
+        return float(features[0])
 
 
 class MemoryPredictor:
@@ -177,8 +176,8 @@ class MemoryBudget:
     - The margin is how far peaks have come out above their predictions (made before the peak
       was fitted): the `quantile` of the last `error_window` ratios peak / predicted - 1, and
       at least `min_margin`. Accurate predictions give batches close to the cap.
-    - No extrapolation: no feature of a batch may exceed `growth` x its largest value measured
-      so far. Batches start as single structures (before any measurement nothing else fits) and
+    - No extrapolation: no feature of a batch may exceed `growth` x its largest value among the
+      measurements fitted. Batches start as single structures (before any measurement nothing else fits) and
       grow geometrically as they are measured, so the fit only predicts near what it has seen.
       The same holds for an eigensolve band of N not seen before.
     - `observe_oom`: a batch that ran out of memory counts as a peak at the cap.
@@ -198,18 +197,13 @@ class MemoryBudget:
         self.quantile, self.min_margin = quantile, min_margin
         self.model = MemoryPredictor(cap, window)
         self.ratios: deque[float] = deque(maxlen=error_window)
-        self.max_features = np.zeros(len(FEATURES))  # in the model's window
+        self.max_features = np.zeros(len(FEATURES))
+        self.margin = min_margin
         self.n_oom = 0
 
     @property
     def limit(self) -> float:
         return self.cap * (1 - self.reserve)
-
-    @property
-    def margin(self) -> float:
-        if not self.ratios:
-            return self.min_margin
-        return max(self.min_margin, float(np.quantile(self.ratios, self.quantile)) - 1)
 
     def predict(self, features: np.ndarray) -> float:
         """Predicted peak with the margin; inf if that would extrapolate (or nothing is known)."""
@@ -223,6 +217,8 @@ class MemoryBudget:
             pred = self.model.predict(features)
             if pred > 0:
                 self.ratios.append(peak / pred)
+                q = float(np.quantile(self.ratios, self.quantile))
+                self.margin = max(self.min_margin, q - 1)
         self.model.observe(features, peak)
         self.max_features = self.model.max_features()
 
@@ -235,40 +231,40 @@ class SizeBucketBatchSampler:
     """
     Batches of similarly-sized structures, each within the predictor's limit.
 
-    Structures are shuffled, then taken a pool of `pool` structures at a time and sorted by
-    (orbital count, k-points), so that batch-mates are alike. Each sorted pool is cut into
-    segments of `segment` structures, which are visited in shuffled order (so that batch sizes
-    don't run in order through the epoch). Within a segment, each batch is packed greedily, while
-    the predictor says it fits and up to `max_batch` structures, only when it is asked for: a
-    change to the predictor applies to the next batch packed. A structure that doesn't fit on
-    its own gets a batch of its own.
+    Structures are shuffled, then taken a pool at a time and sorted by (orbital count, k-points),
+    so that batch-mates are alike. Each sorted pool is cut into segments, which are visited in
+    shuffled order (so that batch sizes don't run in order through the epoch). Within a segment,
+    each batch is packed greedily while the predictor says it fits, and only when it is asked
+    for: a change to the predictor applies to the next batch packed. A structure that doesn't fit
+    on its own gets a batch of its own.
+
+    Pools and segments hold about `pool` and `segment` batches' worth of structures, by a running
+    mean of batch size (starting at `mean_batch`), so neither caps how large batches get.
     """
 
     def __init__(
         self,
         sizes: StructureSizes,
         predictor: Predictor,
-        max_batch: int = 64,
         shuffle: bool = True,
-        pool: int = 3200,
-        segment: int = 256,
+        pool: int = 100,
+        segment: int = 8,
         seed: int = 0,
+        mean_batch: float = 32.0,
     ):
         self.sizes, self.predictor = sizes, predictor
-        self.max_batch, self.shuffle, self.seed = max_batch, shuffle, seed
-        self.pool, self.segment = pool, segment
+        self.shuffle, self.seed, self.pool, self.segment = shuffle, seed, pool, segment
+        self.mean_batch = mean_batch
         self.epoch = 0
         # an estimate (batch sizes may change during the epoch): DataLoader and logging use it
         self._len = sum(1 for _ in self._batches(np.random.default_rng(seed)))
+        self.mean_batch = mean_batch
 
     def _pack(self, idx: np.ndarray):
         """Greedy batches of `idx`, in order, each packed when the previous one is taken."""
         cur = _Running(self.sizes)
         for i in idx:
-            if cur.idx and (
-                len(cur.idx) >= self.max_batch
-                or self.predictor.predict(cur.features(extra=i)) > self.predictor.limit
-            ):
+            if cur.idx and self.predictor.predict(cur.features(extra=i)) > self.predictor.limit:
                 yield cur.idx
                 cur = _Running(self.sizes)
             cur.add(i)
@@ -278,14 +274,20 @@ class SizeBucketBatchSampler:
     def _batches(self, rng: np.random.Generator):
         sz = self.sizes
         order = rng.permutation(len(sz)) if self.shuffle else np.arange(len(sz))
-        for c in range(0, len(order), self.pool):
-            idx = order[c : c + self.pool]
+        c = 0
+        while c < len(order):
+            n_pool = max(1, round(self.pool * self.mean_batch))
+            n_seg = max(1, round(self.segment * self.mean_batch))
+            idx = order[c : c + n_pool]
+            c += n_pool
             idx = idx[np.lexsort((sz.n_k[idx], sz.n_orb[idx]))]
-            starts = np.arange(0, len(idx), self.segment)
+            starts = np.arange(0, len(idx), n_seg)
             if self.shuffle:
                 starts = rng.permutation(starts)
             for s in starts:
-                yield from self._pack(idx[s : s + self.segment])
+                for b in self._pack(idx[s : s + n_seg]):
+                    self.mean_batch += 0.05 * (len(b) - self.mean_batch)
+                    yield b
 
     def __iter__(self):
         rng = np.random.default_rng((self.seed, self.epoch))

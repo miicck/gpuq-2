@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import torch
 
+from gpuq.batching import MemoryBudget, StructureCap, batch_features
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
 from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
@@ -112,6 +113,66 @@ def setup_device(mem_fraction: float) -> torch.device:
     return torch.device("cuda")
 
 
+# Structures per batch where GPU memory can't be measured (CPU)
+CPU_BATCH = 8
+
+
+class GpuMemory:
+    """Each batch's peak GPU memory (reset before it), against a cap of `fraction` of the GPU."""
+
+    def __init__(self, device: torch.device, fraction: float):
+        self.cap = fraction * torch.cuda.get_device_properties(device).total_memory
+
+    def reset(self):
+        torch.cuda.reset_peak_memory_stats()
+
+    def peak(self) -> float:
+        return torch.cuda.max_memory_allocated()
+
+
+def memory_meter(device: torch.device, fraction: float) -> GpuMemory | None:
+    return GpuMemory(device, fraction) if device.type == "cuda" else None
+
+
+def make_budget(meter: GpuMemory | None):
+    """A predictor for batches: filling the meter's cap, or CPU_BATCH structures without one."""
+    return MemoryBudget(meter.cap) if meter is not None else StructureCap(CPU_BATCH)
+
+
+def run_budgeted(loader, fn, device, meter: GpuMemory | None):
+    """
+    fn(batch, on `device`) for every batch of `loader`, recording each batch's peak memory in the
+    loader's MemoryBudget. A batch that runs out of memory is recorded as such, split in half
+    and re-run (collated afresh from the dataset), so that every structure is processed.
+    """
+    sampler = loader.batch_sampler
+    for batch in loader:
+        stack = [batch]
+        while stack:
+            b = stack.pop()
+            idx = b["index"]
+            if meter is not None:
+                meter.reset()
+            try:
+                fn(to_device(b, device))
+                oom = False
+            except torch.OutOfMemoryError:
+                if meter is None or len(idx) == 1:
+                    raise
+                oom = True
+            if meter is None:
+                continue
+            f = batch_features(sampler.sizes, idx)
+            if not oom:
+                sampler.predictor.observe(f, meter.peak())
+                continue
+            torch.cuda.empty_cache()
+            sampler.predictor.observe_oom(f)
+            half = len(idx) // 2
+            for part in (idx[half:], idx[:half]):  # first half runs first
+                stack.append(loader.collate_fn([loader.dataset[int(i)] for i in part]))
+
+
 # Config fields added after checkpoints already existed, with the values that reproduce how
 # those older models were built (their current defaults may differ).
 LEGACY_CONFIG = {"global_shift": False, "overlap": False}
@@ -126,13 +187,14 @@ def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
 
 
 @torch.no_grad()
-def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
+def evaluate(model, loader, loss_fn, device, count_offset: bool = True, meter=None) -> dict:
     model.eval()
     tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0, "band_mae": 0.0, "band_rmse": 0.0}
     tot["counted"] = 0.0
     n = n_bm = 0
-    for batch in loader:
-        batch = to_device(batch, device)
+
+    def run(batch):
+        nonlocal n, n_bm
         if count_offset:
             batch["n_valence"] = model.valence_electrons(batch)
         eps = model(batch)
@@ -148,6 +210,8 @@ def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
         tot["counted"] += float(bm["counted"].sum())
         n += S
         n_bm += int(ok.sum())
+
+    run_budgeted(loader, run, device, meter)
     model.train()
     res = {k: v / max(n, 1) for k, v in tot.items()}
     for k in ("band_mae", "band_rmse"):
@@ -167,7 +231,12 @@ def main():
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
     )
     p.add_argument(
-        "--gpu-mem-fraction", type=float, default=0.35, help="hard cap on this process's GPU use"
+        "--gpu-mem-fraction",
+        type=float,
+        default=0.35,
+        help="fraction of the GPU to fill: batches are sized by a model of their peak memory, "
+        "learned from measured peaks during the run, to use up to this (also a hard cap). More "
+        "memory means larger batches.",
     )
     p.add_argument(
         "--exclude-f-block",
@@ -182,13 +251,6 @@ def main():
         "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
         "time, and the final full validation is budgeted to finish by the deadline.",
     )
-    p.add_argument(
-        "--max-cost",
-        type=float,
-        default=3e7,
-        help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
-    )
-    p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
@@ -280,21 +342,23 @@ def main():
     train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude, max_k=a.max_k)
     val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
-    loader_args = dict(
-        neighbors=cfg.neighbors,
-        basis=model.element_basis,
-        max_cost=a.max_cost,
-        max_batch=a.max_batch,
-        workers=a.workers,
+    # Batches fill the memory cap by models of their peak learned during the run: one for
+    # training steps, one for validation (no gradients, so larger batches)
+    meter = memory_meter(device, a.gpu_mem_fraction)
+    train_budget, val_budget = make_budget(meter), make_budget(meter)
+    loader_args = dict(neighbors=cfg.neighbors, basis=model.element_basis, workers=a.workers)
+    train_dl = make_loader(
+        train_ds, shuffle=True, seed=a.seed, predictor=train_budget, **loader_args
     )
-    train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
-    val_dl = make_loader(val_ds, shuffle=False, **loader_args)
+    val_dl = make_loader(val_ds, shuffle=False, predictor=val_budget, **loader_args)
     # A random (not size-sorted) subset, so periodic validation represents the whole population
     val_sub = BandDataset(
         a.data, "val", limit=a.val_structures, exclude_z=exclude, max_k=a.max_k, resample_k=False
     )
-    val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
-    print(f"Batches/epoch: {len(train_dl)} (~{len(train_ds) / len(train_dl):.1f} structures each)")
+    val_sub_dl = make_loader(val_sub, shuffle=False, predictor=val_budget, **loader_args)
+    train_sizes = train_dl.batch_sampler.sizes
+    if meter is not None:
+        print(f"Batches sized to fill {meter.cap / 2**30:.1f} GiB of GPU memory")
 
     if a.loss == "band":
         loss_fn = BandMatchedLoss(
@@ -362,18 +426,23 @@ def main():
 
     run_loss = run_w1 = 0.0
     run_n = n_skipped = 0
+    peak = 0.0  # the last training batch's peak memory
     run_shifted = 0.0
     # throughput in training structures per second, excluding time spent validating:
     # win_* since the last progress line, csv_* since the last log.csv row
-    win_structs, win_t0 = 0, time.time()
+    win_structs, win_steps, win_t0 = 0, 0, time.time()
     csv_structs, csv_time = 0, 0.0
     model.train()
     while progress() < 1:
         for batch in train_dl:
+            idx = batch["index"]
+            if meter is not None:
+                meter.reset()
             batch = to_device(batch, device)
-            if a.band_offset == "count":
-                batch["n_valence"] = model.valence_electrons(batch)
+            oom = False
             try:
+                if a.band_offset == "count":
+                    batch["n_valence"] = model.valence_electrons(batch)
                 eps, aux = model(batch, return_aux=True)
                 out = loss_fn(eps, batch)
                 if "overlap_min_eig" in aux:
@@ -383,16 +452,29 @@ def main():
                     gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
                     out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
                     run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
+                if not torch.isfinite(out["loss"]):
+                    n_skipped += 1
+                    continue
+                opt.zero_grad(set_to_none=True)
+                out["loss"].backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
+                opt.step()
             except torch.linalg.LinAlgError:
                 n_skipped += 1
                 continue
-            if not torch.isfinite(out["loss"]):
-                n_skipped += 1
+            except torch.OutOfMemoryError:
+                if meter is None:
+                    raise
+                oom = True
+            if oom:  # skip the batch; the budget learns from it
+                eps = aux = out = None
+                opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                train_budget.observe_oom(batch_features(train_sizes, idx))
                 continue
-            opt.zero_grad(set_to_none=True)
-            out["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
-            opt.step()
+            if meter is not None:
+                peak = meter.peak()
+                train_budget.observe(batch_features(train_sizes, idx), peak)
             sched.step()
             step += 1
             seen += len(batch["n_atoms"])
@@ -400,6 +482,7 @@ def main():
             run_w1 += float(out["w1"].mean())
             run_n += 1
             win_structs += len(batch["n_atoms"])
+            win_steps += 1
             bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
             out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
             log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
@@ -408,16 +491,24 @@ def main():
             if step % 100 == 0 or step % a.eval_every == 0 or finished:
                 dt = time.time() - win_t0
                 sps = win_structs / max(dt, 1e-9)
+                per_batch = win_structs / max(win_steps, 1)
                 csv_structs, csv_time = csv_structs + win_structs, csv_time + dt
-                win_structs, win_t0 = 0, time.time()
+                win_structs, win_steps, win_t0 = 0, 0, time.time()
             if step % 100 == 0:
                 print(
                     f"step {step} ({progress():.1%}) ep {seen / len(train_ds):.2f} "
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
-                    f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
+                    f"{per_batch:.1f}/batch"
+                    + (
+                        f" peak {peak / 2**30:.1f}/{meter.cap / 2**30:.1f}GiB "
+                        f"margin {train_budget.margin:.0%}"
+                        if meter is not None
+                        else ""
+                    )
                     + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
-                    + (f" (skipped {n_skipped})" if n_skipped else ""),
+                    + (f" (skipped {n_skipped})" if n_skipped else "")
+                    + (f" (out of memory {train_budget.n_oom})" if meter and train_budget.n_oom else ""),
                     flush=True,
                 )
             if step % a.eval_every == 0 or finished:
@@ -428,6 +519,7 @@ def main():
                     loss_fn,
                     device,
                     count_offset=a.band_offset == "count",
+                    meter=meter,
                 )
                 n_val = len(val_ds) if finished else len(val_sub)
                 log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])

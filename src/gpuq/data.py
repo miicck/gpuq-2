@@ -16,7 +16,7 @@ import polars as pl
 import torch
 from tqdm import tqdm
 
-from gpuq.batching import CostCap, SizeBucketBatchSampler, StructureSizes
+from gpuq.batching import Predictor, SizeBucketBatchSampler, StructureSizes
 from gpuq.orbitals import ElementBasis
 
 # epcdata's xml eigenvalues and Fermi energies are in Rydberg (check: elemental Al's occupied
@@ -271,6 +271,7 @@ class BandDataset(torch.utils.data.Dataset):
             "eig": eig,
             "e_max": self.e_max[i],
             "n_electrons": int(self.n_electrons[i]),
+            "index": i,
         }
 
 
@@ -382,6 +383,7 @@ def collate(samples: list[dict], neighbors: NeighborConfig) -> dict:
         "eig": torch.from_numpy(eig),
         "e_max": torch.tensor([s["e_max"] for s in samples], dtype=torch.float32),
         "n_electrons": torch.tensor([s.get("n_electrons", -1) for s in samples]),
+        "index": np.array([s.get("index", -1) for s in samples]),  # in the dataset
     }
 
 
@@ -416,13 +418,16 @@ def make_loader(
     neighbors: NeighborConfig,
     basis: ElementBasis,
     shuffle: bool,
-    max_cost: float = 3e7,
-    max_batch: int = 64,
+    predictor: Predictor,
     workers: int = 8,
     seed: int = 0,
 ) -> torch.utils.data.DataLoader:
+    """
+    Batches sized by `predictor` (see gpuq.batching). The sampler, with the structures' sizes, is
+    the loader's `batch_sampler`; batches carry their structures' dataset positions as "index".
+    """
     sampler = SizeBucketBatchSampler(
-        structure_sizes(ds, neighbors, basis), CostCap(max_cost), max_batch, shuffle, seed=seed
+        structure_sizes(ds, neighbors, basis), predictor, shuffle, seed=seed
     )
     return torch.utils.data.DataLoader(
         ds,
