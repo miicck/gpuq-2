@@ -235,16 +235,6 @@ class BandDataset(torch.utils.data.Dataset):
         lat = self.lattice.flat.reshape(-1, 3, 3)
         self.volume = np.abs(np.linalg.det(lat))
 
-    def edge_estimate(self, nb: "NeighborConfig") -> np.ndarray:
-        """
-        Generous estimate of the number of (canonical) bonds per structure. Measured on the data,
-        directed bonds per atom are ~1.1 (median) to ~1.4 (p99) x k * margin^3; sparse cells can
-        hit max_cutoff first, which only lowers the count.
-        """
-        per_atom = 1.4 * nb.n_neighbors * nb.margin**3
-        within_max = (self.n_atoms / self.volume) * (4 / 3) * np.pi * nb.max_cutoff**3
-        return self.n_atoms * np.minimum(per_atom, within_max) / 2
-
     def orbital_counts(self, basis: ElementBasis) -> np.ndarray:
         """Real orbitals per structure in this per-element basis (its matrix size)."""
         per_z = basis.orbital_mask(int(self.z.flat.max())).sum(-1).numpy()
@@ -437,57 +427,38 @@ class Collate:
 
 class SizeBucketBatchSampler(torch.utils.data.Sampler):
     """
-    Batches of similarly-sized structures, each capped in padded cost.
+    Batches of `batch_structures` similarly-sized structures: the optimisation batch, fixed
+    whatever the memory (micro-batching splits a batch to fit memory; see MemoryPlanner).
 
-    A batch's matrices are padded to its largest orbital count (N), and its Bloch sums to its
-    largest k-mesh (K). The dominant tensors are the assembled matrices, S * K * N^2 elements,
-    and the per-bond Bloch terms, K * sum(orbital pairs over bonds), so
-    cost = K * (S * N^2 + sum(pairs)). Structures are shuffled, sorted by size within pools of
-    `pool` batches so that batch-mates are alike, then packed greedily under `max_cost`.
+    A batch's matrices are padded to its largest orbital count and its Bloch sums to its
+    largest k-mesh, so batch-mates should be alike: structures are shuffled, sorted by (orbital
+    count, k-points) within pools of `pool` batches, and cut into consecutive batches. Only the
+    last batch of an epoch can be smaller.
     """
 
     def __init__(
         self,
         n_orb: np.ndarray,
         n_k: np.ndarray,
-        n_pairs: np.ndarray,
-        max_cost: float,
-        max_batch: int = 64,
+        batch_structures: int,
         shuffle: bool = True,
         pool: int = 50,
         seed: int = 0,
     ):
         self.n_orb, self.n_k = np.asarray(n_orb), np.asarray(n_k)
-        self.n_pairs = np.asarray(n_pairs, dtype=np.float64)
-        self.max_cost, self.max_batch, self.shuffle = max_cost, max_batch, shuffle
+        self.batch_structures, self.shuffle = batch_structures, shuffle
         self.pool, self.seed = pool, seed
         self.epoch = 0
-        self._len = len(self._batches(np.random.default_rng(seed)))
-
-    @staticmethod
-    def cost(n_structs: int, k_max: int, n_max: int, pairs: float) -> float:
-        return k_max * (n_structs * n_max * n_max + pairs)
 
     def _batches(self, rng: np.random.Generator) -> list[list[int]]:
-        order = rng.permutation(len(self.n_orb)) if self.shuffle else np.arange(len(self.n_orb))
-        chunk = self.pool * self.max_batch
+        n, B = len(self.n_orb), self.batch_structures
+        order = rng.permutation(n) if self.shuffle else np.arange(n)
+        chunk = self.pool * B
         batches = []
-        for c in range(0, len(order), chunk):
+        for c in range(0, n, chunk):
             idx = order[c : c + chunk]
             idx = idx[np.lexsort((self.n_k[idx], self.n_orb[idx]))]
-            cur, k_max, n_max, pairs = [], 0, 0, 0.0
-            for i in idx:
-                k, n = max(k_max, self.n_k[i]), max(n_max, self.n_orb[i])
-                b = pairs + self.n_pairs[i]
-                if cur and (
-                    len(cur) >= self.max_batch or self.cost(len(cur) + 1, k, n, b) > self.max_cost
-                ):
-                    batches.append(cur)
-                    cur, k, n, b = [], self.n_k[i], self.n_orb[i], self.n_pairs[i]
-                cur.append(int(i))
-                k_max, n_max, pairs = k, n, b
-            if cur:
-                batches.append(cur)
+            batches += [idx[b : b + B].tolist() for b in range(0, len(idx), B)]
         if self.shuffle:
             batches = [batches[i] for i in rng.permutation(len(batches))]
         return batches
@@ -498,7 +469,7 @@ class SizeBucketBatchSampler(torch.utils.data.Sampler):
         yield from self._batches(rng)
 
     def __len__(self) -> int:
-        return self._len
+        return -(-len(self.n_orb) // self.batch_structures)
 
 
 def make_loader(
@@ -506,16 +477,12 @@ def make_loader(
     neighbors: NeighborConfig,
     basis: ElementBasis,
     shuffle: bool,
-    max_cost: float = 3e7,
-    max_batch: int = 64,
+    batch_structures: int = 30,
     workers: int = 8,
     seed: int = 0,
 ) -> torch.utils.data.DataLoader:
-    n_orb = ds.orbital_counts(basis)
-    # orbital pairs over bonds: bonds x (mean orbitals per atom)^2
-    n_pairs = ds.edge_estimate(neighbors) * (n_orb / ds.n_atoms) ** 2
     sampler = SizeBucketBatchSampler(
-        n_orb, ds.n_k_used, n_pairs, max_cost, max_batch, shuffle, seed=seed
+        ds.orbital_counts(basis), ds.n_k_used, batch_structures, shuffle, seed=seed
     )
     return torch.utils.data.DataLoader(
         ds,

@@ -55,10 +55,16 @@ uv run gpuq-plot-training runs/my-run
   cycle as one curve. Each cycle's final checkpoint is kept as `last_step<N>.pt`, and
   `best.pt` is only replaced by a better validation loss. Vary `--seed` per cycle for a fresh
   batch order.
-- **GPU memory:** capped at 35% of the GPU (`--gpu-mem-fraction`). `--max-cost` (default 3e7)
-  limits batch size: k-points x (structures x orbitals^2 + orbital pairs over bonds), padded to
-  the batch's largest. Batches group structures of similar orbital count; the model above peaks
-  at about 3.5 GiB.
+- **Batches and GPU memory:** each optimisation step uses `--batch-structures` (default 30)
+  structures of similar orbital count and k-mesh, whatever the memory. A batch is split into
+  micro-batches predicted to fit `--gpu-mem-fraction` (default 35%) of the GPU, and their
+  gradients are accumulated, so the step is exactly the full batch's: memory settings change
+  speed, not what is trained. The prediction is a sum of terms for the tensors the model builds
+  (assembled matrices, Bloch terms, eigensolver, network activations, loss), with coefficients
+  fitted to measured peaks: seeded by probe micro-batches at startup and refined on every
+  micro-batch after. The fraction is a target, not a cap: a micro-batch that overshoots its
+  prediction can use more (the planning margin then widens), and only filling the whole card
+  stops the run.
 - **Outputs:** the run directory gets `best.pt`, `last.pt` and `log.csv`. The log includes
   validation W1 and training throughput (`train_sps`). Progress goes to stdout.
 - **Long runs:** to keep training after the terminal closes, wrap the command:

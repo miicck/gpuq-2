@@ -75,7 +75,7 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
             "1",
             "--n-neighbors",
             "6",
-            "--max-batch",
+            "--batch-structures",
             "2",
             *extra,
         ],
@@ -180,7 +180,7 @@ def test_append_continues_the_run_as_one_history(tmp_path, monkeypatch):
         "1",
         "--n-neighbors",
         "6",
-        "--max-batch",
+        "--batch-structures",
         "2",
     ]
     monkeypatch.setattr(sys, "argv", base)

@@ -14,7 +14,7 @@ from gpuq.train import eval_chunk, eval_chunks, load_checkpoint, setup_device
 
 
 @torch.no_grad()
-def per_structure_metrics(model, ds, loss_fn, device, mem_fraction, max_cost, workers):
+def per_structure_metrics(model, ds, loss_fn, device, mem_fraction, batch_structures, workers):
     """Per-structure metrics over ds, in micro-batches planned to fit mem_fraction of the GPU."""
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
@@ -23,7 +23,7 @@ def per_structure_metrics(model, ds, loss_fn, device, mem_fraction, max_cost, wo
         model.cfg.neighbors,
         model.element_basis,
         shuffle=False,
-        max_cost=max_cost,
+        batch_structures=batch_structures,
         workers=workers,
     )
     planner = MemoryPlanner(model, device, mem_fraction)
@@ -163,7 +163,12 @@ def main():
         default=0.35,
         help="GPU memory to plan micro-batches for (a target, not a hard cap)",
     )
-    p.add_argument("--max-cost", type=float, default=3e7, help="padded-size budget per batch")
+    p.add_argument(
+        "--batch-structures",
+        type=int,
+        default=30,
+        help="structures loaded per batch (each split into micro-batches that fit memory)",
+    )
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
@@ -183,7 +188,7 @@ def main():
     )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f, mae, rmse = per_structure_metrics(
-        model, ds, loss_fn, device, a.gpu_mem_fraction, a.max_cost, a.workers
+        model, ds, loss_fn, device, a.gpu_mem_fraction, a.batch_structures, a.workers
     )
     metrics = {
         "split": a.split,

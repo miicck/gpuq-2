@@ -275,12 +275,12 @@ def main():
         "time, and the final full validation is budgeted to finish by the deadline.",
     )
     p.add_argument(
-        "--max-cost",
-        type=float,
-        default=3e7,
-        help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
+        "--batch-structures",
+        type=int,
+        default=30,
+        help="structures per optimisation step (whatever the memory: a batch is split into "
+        "micro-batches that fit --gpu-mem-fraction, with gradients accumulated)",
     )
-    p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
@@ -375,8 +375,7 @@ def main():
     loader_args = dict(
         neighbors=cfg.neighbors,
         basis=model.element_basis,
-        max_cost=a.max_cost,
-        max_batch=a.max_batch,
+        batch_structures=a.batch_structures,
         workers=a.workers,
     )
     train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
