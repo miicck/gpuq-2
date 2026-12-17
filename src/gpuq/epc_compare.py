@@ -157,8 +157,9 @@ def load_records(
         lf = lf.filter(
             ~pl.col("atomic numbers").list.eval(pl.element().is_in(list(exclude_z))).list.any()
         )
-    df = lf.collect()
-    df = df.sample(fraction=1.0, shuffle=True, seed=seed)  # random, not date, order
+    # random, not date, order; sorted first, as the join's row order is not deterministic
+    df = lf.collect().sort("id")
+    df = df.sample(fraction=1.0, shuffle=True, seed=seed)
     out = []
     for row in df.iter_rows(named=True):
         rec = epc_record(row)
