@@ -316,7 +316,7 @@ def epc_lambda(
     modes: np.ndarray,
     mesh=(12, 12, 12),
     sigma: float = 0.02 * RY_EV,
-    e_fermi: float | None = 0.0,
+    e_fermi: float | None = None,
     masses: np.ndarray | None = None,
     min_freq_cm: float = 20.0,
     chunk: int = 64,
@@ -328,11 +328,13 @@ def epc_lambda(
                         delta(e_{n k}) delta(e_{m k+q}),
         g^nu = sum_{kappa alpha} sqrt(hbar / (2 M_kappa w)) e^nu_{kappa alpha} g_{kappa alpha},
 
-    on a Gamma-centred k `mesh`, with Gaussian deltas of width `sigma` (eV) about `e_fermi` (eV
-    relative to the DFT Fermi level, which the model's bands are referred to). N_F is the DOS
-    per spin at e_fermi with the same smearing and mesh, so sum_q w_q sum_nu lambda_{q nu} is the
-    lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports it. e_fermi=None
-    uses the model's self-consistent Fermi level (see self_consistent_fermi_level).
+    on a Gamma-centred k `mesh`, with Gaussian deltas of width `sigma` (eV) about the Fermi
+    level. N_F is the DOS per spin there with the same smearing and mesh, so sum_q w_q sum_nu
+    lambda_{q nu} is the lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports
+    it. By default (e_fermi=None) the Fermi level is the model's self-consistent one at this
+    smearing and mesh, as elphsum sets it for each smearing (see self_consistent_fermi_level);
+    a number fixes it instead (eV relative to the DFT Fermi level, the model's energy zero),
+    e.g. to share one across q-points or to separate Fermi-level placement from g.
 
     q: fractional (reciprocal-lattice) coordinates, commensurate with a small supercell.
     freqs_cm (n_modes,): frequencies in cm^-1. Modes below min_freq_cm (imaginary ones

@@ -160,7 +160,7 @@ def test_self_consistent_fermi_level_is_used(model):
     modes /= np.linalg.norm(modes)
     kw = dict(mesh=(3, 3, 3), sigma=0.5)
     ef = self_consistent_fermi_level(model, FRAC, LATTICE, Z, **kw)
-    out = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, e_fermi=None, **kw)
+    out = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, **kw)  # the default
     assert out["e_fermi"] == ef
     fixed = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, e_fermi=ef, **kw)
     np.testing.assert_allclose(out["lambda"], fixed["lambda"])

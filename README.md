@@ -109,11 +109,13 @@ given its wavevector q (fractional), frequency ω_qν and dynamical-matrix eigen
     λ_qν = 2 / (N_F ω_qν) Σ_k w_k Σ_mn |g^ν_mn(k, q)|² δ(ε_nk) δ(ε_m,k+q),
     g^ν = Σ_κα (ħ / 2 M_κ ω_qν)^½ e_κα ⟨m, k+q| ∂H/∂u_κα(q) − ε ∂S/∂u_κα(q) |n, k⟩,
 
-with Gaussian deltas at the DFT Fermi level (the model's energy zero), N_F the DOS per spin, and
-ε the mean of the two band energies. `e_fermi=None` (`gpuq-epc --e-fermi scf`) instead
-places the deltas at the model's own Fermi level: the one at which Gaussian occupations, with the
-same smearing on the same mesh, hold the valence electrons its basis describes (QE's `elphsum`
-likewise sets E_F for each smearing). This is the convention of Quantum ESPRESSO's elphon, so
+with Gaussian deltas at the model's self-consistent Fermi level, N_F the DOS per spin, and ε the
+mean of the two band energies. That Fermi level is the one at which Gaussian occupations, with
+the same smearing on the same mesh, hold the valence electrons the basis describes, as QE's
+`elphsum` sets E_F for each smearing. Calculations whose electron count is unknown for the basis
+(mostly f-block) are skipped by `gpuq-epc`. `epc_lambda(e_fermi=...)` can still fix it (eV
+relative to the DFT Fermi level, the model's energy zero), e.g. to tell a misplaced Fermi level
+from a bad g. This is the convention of Quantum ESPRESSO's elphon, so
 Σ_q w_q Σ_ν λ_qν is the λ it reports. ∂H/∂u is the model's exact derivative: on-site energies and
 hoppings depend on the whole environment through the network, so it is found by forward-mode
 differentiation on a q-commensurate supercell. Each bond's adaptive range is held fixed, because
