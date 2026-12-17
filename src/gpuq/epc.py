@@ -119,8 +119,15 @@ def parameter_response(model, frac, lattice, z, q) -> dict:
     return response(model, supercell(frac, lattice, z, q, model.cfg.neighbors), q)
 
 
-def response(model, sc: dict, q) -> dict:
-    """parameter_response on a prebuilt `supercell`, differentiable with respect to the model."""
+def response(model, sc: dict, q, coeffs=None, checkpoint: bool = False) -> dict:
+    """
+    parameter_response on a prebuilt `supercell`, differentiable with respect to the model.
+
+    coeffs (V, P) complex: the response to V combinations of the patterns instead (e.g. phonon
+    modes, see mode_coefficients), in place of the P patterns; it is linear, but this needs
+    2 V rather than 2 P forward-mode passes. checkpoint: recompute each pass in the backward
+    pass rather than keep its graph (whose memory would otherwise grow with V).
+    """
     nat, ncell, cell = sc["n_atoms"], sc["ncell"], sc["cell"]
     b = to_model(model, sc["batch"])
     n_sc = len(b["z"])
@@ -138,22 +145,37 @@ def response(model, sc: dict, q) -> dict:
             out.append(tb["overlap_blocks"][home])
         return tuple(out)
 
-    theta = 2 * math.pi * torch.as_tensor(cell @ np.asarray(q, dtype=np.float64), device=dev)
-    kappa = torch.arange(n_sc, device=dev) % nat
-    u0 = torch.zeros(n_sc, 3, dtype=dt, device=dev)
-    waves = [torch.cos(theta), torch.sin(theta)]
-    real = bool((waves[1].abs() < 1e-12).all())  # e.g. q = 0 or 1/2: no imaginary part
+    def derivative(t):
+        return torch.func.jvp(params, (torch.zeros_like(t),), (t,))[1]
+
+    if checkpoint:
+        from torch.utils.checkpoint import checkpoint as ckpt
+
+        def jvp(t):
+            return ckpt(derivative, t, use_reentrant=False)
+    else:
+        jvp = derivative
+
+    # tangent of direction v in cell l: T = sum_p coeffs_vp exp(i theta_l) along p; its complex
+    # response is J Re T + i J Im T
+    theta = 2 * math.pi * cell @ np.asarray(q, dtype=np.float64)  # (n_sc,)
+    P = 3 * nat
+    coeffs = np.eye(P) if coeffs is None else np.asarray(coeffs).reshape(-1, P)
+    kappa = np.arange(n_sc) % nat
+    T = coeffs.reshape(-1, nat, 3)[:, kappa] * np.exp(1j * theta)[None, :, None]  # (V, n_sc, 3)
     resp = []
-    for p in range(3 * nat):
+    for tv in T:
         parts = []
-        for wave in waves[:1] if real else waves:
-            t = torch.zeros_like(u0)
-            sel = kappa == p // 3
-            t[sel, p % 3] = wave[sel].to(dt)
-            parts.append(torch.func.jvp(params, (u0,), (t,))[1])
-        if real:
-            parts.append([torch.zeros_like(x) for x in parts[0]])
-        resp.append([torch.complex(re, im) for re, im in zip(*parts)])
+        for part in (tv.real, tv.imag):
+            if np.abs(part).max() < 1e-14:  # e.g. Im T of a pattern at q = 0
+                parts.append(None)
+            else:
+                parts.append(jvp(torch.as_tensor(part, dtype=dt, device=dev)))
+        ref = parts[0] if parts[0] is not None else parts[1]
+        if ref is None:
+            raise ValueError("zero displacement direction")
+        re, im = [p if p is not None else [torch.zeros_like(x) for x in ref] for p in parts]
+        resp.append([torch.complex(r, i) for r, i in zip(re, im)])
     resp = [torch.stack(r) for r in zip(*resp)]
 
     # bond (i in cell 0) -> (j in cell l_j, supercell offset m): primitive offset l_j + N m
@@ -464,19 +486,10 @@ def smeared_projector(H: torch.Tensor, sigma: float) -> torch.Tensor:
     return _SmearedProjector.apply(H, sigma)
 
 
-def project_modes(resp: dict, a: torch.Tensor) -> dict:
-    """The parameter response to modes: patterns p combined with the coefficients a (V, P)."""
-    out = dict(resp)
-    for key in ("onsite", "blocks", "overlap_blocks"):
-        if key in resp:
-            out[key] = torch.einsum("vp,p...->v...", a.to(resp[key].dtype), resp[key])
-    return out
-
-
 def fermi_surface_sum(model, batch, tb, resp, k, q, e_fermi, sigma: float) -> torch.Tensor:
     """
     T_v(k) = sum_mn |g^v_mn(k, q)|^2 delta(e_{m k+q} - E_F) delta(e_{n k} - E_F) (V, K) for the
-    V perturbations of resp (e.g. project_modes), with g as in `coupling`. Differentiable with
+    V perturbations of resp (e.g. response along modes), with g as in `coupling`. Differentiable with
     respect to the model, resp and e_fermi (a scalar tensor or float), as Tr[A P_k A^H P_{k+q}]
     with smeared_projector's P in the Loewdin basis (H' = L^-1 H L^-H), where
 
@@ -561,13 +574,15 @@ def lambda_estimate(
     item: dict,
     n_k: int | None = None,
     generator: torch.Generator | None = None,
+    modes=None,
     chunk: int = 64,
 ) -> dict:
     """
     lambda_{q nu} of one q of a structure (see epc_lambda), differentiable with respect to the
     model, including through its self-consistent Fermi level and DOS.
 
-    item: see lambda_item; V is the number of modes it kept.
+    item: see lambda_item. modes: indices into its kept modes, to compute only those (V of
+    them; default all it kept).
 
     E_F and N_F come from the whole mesh. The Fermi-surface sum is over the whole mesh with
     n_k=None, or else is an unbiased estimate from n_k mesh points drawn with probability
@@ -578,7 +593,6 @@ def lambda_estimate(
     """
     batch = to_model(model, item["batch"])
     dt, dev = batch["edge_vec"].dtype, batch["edge_vec"].device
-    cdt = torch.complex128 if dt == torch.float64 else torch.complex64
     sigma = float(item["sigma"])
     tb = model.tb_parameters(batch)
     k_all = torch.as_tensor(monkhorst_pack(item["mesh"]), dtype=dt, device=dev)
@@ -587,8 +601,10 @@ def lambda_estimate(
     d = gaussian(e - ef, sigma)
     dos = d.sum(-1).mean()
 
-    resp = response(model, item["sc"], item["q"])
-    resp = project_modes(resp, torch.as_tensor(item["a"], dtype=cdt, device=dev))
+    a, w = item["a"], item["w"]
+    if modes is not None:
+        a, w = a[modes], w[modes]
+    resp = response(model, item["sc"], item["q"], a, checkpoint=torch.is_grad_enabled())
     if n_k is None:
         k, wk = k_all, torch.full((len(k_all),), 1.0 / len(k_all), dtype=dt, device=dev)
     else:
@@ -601,7 +617,7 @@ def lambda_estimate(
         (fermi_surface_sum(model, batch, tb, resp, kc, item["q"], ef, sigma) * wc).sum(-1)
         for kc, wc in zip(k.split(chunk), wk.split(chunk))
     )
-    w = torch.as_tensor(item["w"], dtype=dt, device=dev)
+    w = torch.as_tensor(w, dtype=dt, device=dev)
     return {"lambda": 2.0 * acc / (dos * w), "dos": dos, "e_fermi": ef}
 
 

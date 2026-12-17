@@ -123,26 +123,29 @@ def k_mesh(lattice: np.ndarray, spacing: float) -> tuple[int, int, int]:
 
 def load_records(
     bands_path: str,
-    split: str,
+    split: str | None,
     limit: int | None,
     max_atoms: int,
     exclude_z: frozenset[int] | None,
     seed: int = 0,
 ) -> list[dict]:
     """
-    EPC records of the structures in `split` of the band data (its split is per unique
-    structure, so no structure the model was fitted to leaks in through another calculation).
+    EPC records of the structures in `split` (None: every split, each record's in its
+    "split") of the band data, whose split is per unique structure, so no structure the model
+    was fitted to leaks in through another calculation.
     """
     import polars as pl
     from epcdata.paths import load_local_dataset_lazy
 
     primary = load_local_dataset_lazy()
+    bands = pl.scan_parquet(bands_path)
+    if split is not None:
+        bands = bands.filter(pl.col("split") == split)
     split_structs = (
-        pl.scan_parquet(bands_path)
-        .filter(pl.col("split") == split)
-        .select("id")
+        bands.select("id", "split")
         .join(primary.select("id", "unique structure index"), on="id")
-        .select("unique structure index")
+        .select("unique structure index", "split")
+        .unique("unique structure index")
     )
     lf = (
         primary.select(EPC_COLUMNS)
@@ -151,7 +154,7 @@ def load_records(
             & pl.col("matdyn eigenvectors real").is_not_null()
             & pl.col("atomic numbers").list.len().is_between(1, max_atoms)
         )
-        .join(split_structs, on="unique structure index", how="semi")
+        .join(split_structs, on="unique structure index")
     )
     if exclude_z:
         lf = lf.filter(
@@ -164,6 +167,7 @@ def load_records(
     for row in df.iter_rows(named=True):
         rec = epc_record(row)
         if rec is not None:
+            rec["split"] = row["split"]
             out.append(rec)
             if limit is not None and len(out) >= limit:
                 break

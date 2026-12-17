@@ -1,0 +1,75 @@
+import numpy as np
+import polars as pl
+import pytest
+import torch
+
+from gpuq.epc import RY_EV, lambda_estimate
+from gpuq.epc_compare import epc_record
+from gpuq.epc_data import EpcDataset, epc_loss
+from tests.test_epc_compare import synthetic_row
+from tests.test_model import make_model
+
+
+def write_epc(path, splits=("train", "val")):
+    rows = []
+    for n, split in enumerate(splits):
+        rec = epc_record({**synthetic_row(n)[0], "id": f"c{n}"})
+        rows.append(
+            {
+                "id": rec["id"],
+                "split": split,
+                "z": rec["z"].tolist(),
+                "frac": rec["frac"].ravel().tolist(),
+                "lattice": rec["lattice"].ravel().tolist(),
+                "q": rec["q"].ravel().tolist(),
+                "freqs": rec["freqs"].ravel().tolist(),
+                "modes_re": rec["modes"].real.ravel().tolist(),
+                "modes_im": rec["modes"].imag.ravel().tolist(),
+                "lam": rec["lam"].ravel().tolist(),
+                "smearings": rec["smearings"].tolist(),
+            }
+        )
+    pl.DataFrame(rows).write_parquet(path)
+    return rec
+
+
+@pytest.fixture(scope="module")
+def model():
+    return make_model("auto", True)
+
+
+def test_dataset_items(tmp_path, model):
+    path = tmp_path / "epc.parquet"
+    write_epc(path)
+    kw = dict(basis=model.element_basis, neighbors=model.cfg.neighbors, k_spacing=1.5)
+    ds = EpcDataset(path, "train", **kw)
+    rec = epc_record({**synthetic_row(0)[0], "id": "c0"})
+    assert len(ds) == 4  # every q of c0 (supercells of <= 8 atoms)
+    item = ds[2]
+    s = 3  # 0.02 Ry
+    np.testing.assert_allclose(item["sigma"], 0.02 * RY_EV)
+    np.testing.assert_allclose(item["q"], rec["q"][2])
+    np.testing.assert_allclose(item["lam_dft"], rec["lam"][2, s], rtol=1e-6)
+    assert item["n_electrons"] == 4 + 3  # Si, B
+    assert len(item["groups"]) == len(item["a"]) == 6
+    # large supercells and smearings that aren't stored are left out
+    assert len(EpcDataset(path, "train", max_sc_atoms=4, **kw)) == 3  # 1 or 2 cells: 2 or 4 atoms
+    assert len(EpcDataset(path, "train", smearing_ev=0.1, **kw)) == 0
+    assert len(EpcDataset(path, "val", **kw)) == 4
+
+    dl = ds.loader(workers=0, seed=1)
+    out = lambda_estimate(model.float(), next(iter(dl)), n_k=4)
+    model.double()
+    assert out["lambda"].shape == (6,) and torch.isfinite(out["lambda"]).all()
+
+
+def test_epc_loss_compares_degenerate_groups():
+    tb = torch.tensor([0.1, 0.3, 0.2], dtype=torch.float64, requires_grad=True)
+    groups = np.array([0, 0, 1])
+    # the degenerate pair's split doesn't matter, only its sum
+    assert float(epc_loss(tb.detach(), [0.25, 0.15, 0.2], groups)) < 1e-12
+    loss = epc_loss(tb, [0.2, 0.0, 0.1], groups)
+    expect = 0.5 * np.mean(np.log([0.41 / 0.21, 0.21 / 0.11]) ** 2)  # Huber: quadratic below 1
+    np.testing.assert_allclose(loss.item(), expect)
+    loss.backward()
+    assert tb.grad[0] == tb.grad[1] > 0

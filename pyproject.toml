@@ -24,6 +24,7 @@ dependencies = [
 
 [project.scripts]
 gpuq-prepare = "gpuq.prepare:main"
+gpuq-prepare-epc = "gpuq.prepare:main_epc"
 gpuq-train = "gpuq.train:main"
 gpuq-eval = "gpuq.evaluate:main"
 gpuq-plot-training = "gpuq.plot_training:main"
