@@ -8,10 +8,12 @@ Each batch is packed only when the DataLoader asks for it, so a predictor that t
 updates takes effect within the DataLoader's prefetch.
 """
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
+from scipy.optimize import nnls
 
 # Size features of a batch. A batch is padded to its largest k-mesh (K), orbital count (N) and
 # band count (B), so some features use those maxima:
@@ -112,6 +114,43 @@ class CostCap:
 
     def predict(self, features: np.ndarray) -> float:
         return float(features @ self._w)
+
+
+class MemoryPredictor:
+    """
+    A batch's peak memory (bytes), learned from measured peaks: c + w . features, with c and w
+    non-negative. c covers what every batch pays (weights, gradients, optimiser state); the
+    fit decides which features matter, so nothing about the model's memory use is assumed beyond
+    the list of features. Fitted by non-negative least squares on relative errors (the budget is
+    relative) over the last `window` observations, refitted on each one.
+    """
+
+    def __init__(self, limit: float, window: int = 256):
+        self.limit = limit
+        self._obs: deque[tuple[np.ndarray, float]] = deque(maxlen=window)
+        self.coef: np.ndarray | None = None  # [c, *w]
+
+    @property
+    def fitted(self) -> bool:
+        return self.coef is not None
+
+    def observe(self, features: np.ndarray, peak: float):
+        self._obs.append((np.asarray(features, dtype=np.float64), float(peak)))
+        self._fit()
+
+    def _fit(self):
+        X = np.array([np.concatenate([[1.0], f]) for f, _ in self._obs])
+        y = np.array([p for _, p in self._obs])
+        A = X / y[:, None]  # relative errors: (X @ coef - y) / y
+        scale = np.abs(A).max(0)  # equalise columns for conditioning
+        scale[scale == 0] = 1.0
+        coef, _ = nnls(A / scale, np.ones(len(y)))
+        self.coef = coef / scale
+
+    def predict(self, features: np.ndarray) -> float:
+        if self.coef is None:
+            raise RuntimeError("MemoryPredictor has no observations yet")
+        return float(self.coef[0] + self.coef[1:] @ features)
 
 
 class SizeBucketBatchSampler:

@@ -233,3 +233,43 @@ def test_adaptive_neighbors_respect_the_global_cutoff():
     i, j, n, vec, r_ij = adaptive_neighbor_list(np.zeros((1, 3)), 2.0 * np.eye(3), cfg)
     assert len(i) > 0
     assert (np.linalg.norm(vec, axis=1) < 3.0).all() and np.allclose(r_ij, 3.0)
+
+
+def _true_peak(f, w, c=2e9):
+    return c + f @ w
+
+
+def test_memory_predictor_learns_a_linear_peak_model():
+    from gpuq.batching import FEATURES, MemoryPredictor, batch_features
+
+    sz = _random_sizes()
+    rng = np.random.default_rng(1)
+    w = np.zeros(len(FEATURES))
+    w[FEATURES.index("assembly")] = 16.0
+    w[FEATURES.index("eigh_n2")] = 150.0
+    w[FEATURES.index("atoms")] = 5e4
+    batches = [rng.choice(len(sz), size=rng.integers(1, 40), replace=False) for _ in range(300)]
+    p = MemoryPredictor(limit=1e10)
+    for b in batches[:100]:
+        f = batch_features(sz, b)
+        p.observe(f, _true_peak(f, w) * rng.uniform(0.99, 1.01))  # 1% measurement noise
+    for b in batches[100:]:  # held out
+        f = batch_features(sz, b)
+        assert abs(p.predict(f) / _true_peak(f, w) - 1) < 0.03
+    assert (p.coef >= 0).all()
+
+
+def test_memory_predictor_forgets_old_observations():
+    from gpuq.batching import FEATURES, MemoryPredictor, batch_features
+
+    sz = _random_sizes()
+    rng = np.random.default_rng(2)
+    w = np.zeros(len(FEATURES))
+    w[FEATURES.index("assembly")] = 16.0
+    p = MemoryPredictor(limit=1e10, window=50)
+    for scale in (1.0, 3.0):  # e.g. the model grew: everything per batch costs 3x
+        for _ in range(50):
+            f = batch_features(sz, rng.choice(len(sz), size=10, replace=False))
+            p.observe(f, _true_peak(f, scale * w))
+    f = batch_features(sz, rng.choice(len(sz), size=10, replace=False))
+    assert abs(p.predict(f) / _true_peak(f, 3 * w) - 1) < 0.01
