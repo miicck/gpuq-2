@@ -124,12 +124,16 @@ class MemoryPredictor:
     non-negative. c covers what every batch pays (weights, gradients, optimiser state); the
     fit decides which features matter, so nothing about the model's memory use is assumed beyond
     the list of features. Fitted by non-negative least squares on relative errors (the budget is
-    relative) over the last `window` observations, refitted on each one.
+    relative) over the last `window` observations: refitted on each of the first `refit_every`
+    and on every `refit_every`-th after that. The window is long because memory use doesn't
+    change within a run, and rarely seen kinds of batch (e.g. uncommon N) must stay in the fit.
     """
 
-    def __init__(self, limit: float, window: int = 256):
-        self.limit = limit
+    def __init__(self, limit: float, window: int = 2000, refit_every: int = 10):
+        self.limit, self.refit_every = limit, refit_every
         self._obs: deque[tuple[np.ndarray, float]] = deque(maxlen=window)
+        self._n = 0
+        self._max = np.zeros(len(FEATURES))
         self.coef: np.ndarray | None = None  # [c, *w]
 
     @property
@@ -137,11 +141,19 @@ class MemoryPredictor:
         return self.coef is not None
 
     def observe(self, features: np.ndarray, peak: float):
-        self._obs.append((np.asarray(features, dtype=np.float64), float(peak)))
-        self._fit()
+        features = np.asarray(features, dtype=np.float64)
+        self._obs.append((features, float(peak)))
+        self._n += 1
+        if self._n <= self.refit_every or self._n % self.refit_every == 0:
+            self._fit()
+
+    def max_features(self) -> np.ndarray:
+        """Each feature's largest value among the observations of the latest fit."""
+        return self._max
 
     def _fit(self):
         X = np.array([np.concatenate([[1.0], f]) for f, _ in self._obs])
+        self._max = X[:, 1:].max(0)
         y = np.array([p for _, p in self._obs])
         A = X / y[:, None]  # relative errors: (X @ coef - y) / y
         scale = np.abs(A).max(0)  # equalise columns for conditioning
@@ -153,6 +165,70 @@ class MemoryPredictor:
         if self.coef is None:
             raise RuntimeError("MemoryPredictor has no observations yet")
         return float(self.coef[0] + self.coef[1:] @ features)
+
+
+class MemoryBudget:
+    """
+    Batches sized to fill `cap` bytes of GPU memory, by a MemoryPredictor learned during the run
+    from the peak of every batch (`observe`). Used as the sampler's predictor.
+
+    - A batch fits if its predicted peak x (1 + margin) is within cap x (1 - reserve). The
+      reserve is room for the allocator, which holds more than the tensors alive at the peak.
+    - The margin is how far peaks have come out above their predictions (made before the peak
+      was fitted): the `quantile` of the last `error_window` ratios peak / predicted - 1, and
+      at least `min_margin`. Accurate predictions give batches close to the cap.
+    - No extrapolation: no feature of a batch may exceed `growth` x its largest value measured
+      so far. Batches start as single structures (before any measurement nothing else fits) and
+      grow geometrically as they are measured, so the fit only predicts near what it has seen.
+      The same holds for an eigensolve band of N not seen before.
+    - `observe_oom`: a batch that ran out of memory counts as a peak at the cap.
+    """
+
+    def __init__(
+        self,
+        cap: float,
+        reserve: float = 0.1,
+        growth: float = 2.0,
+        quantile: float = 0.95,
+        min_margin: float = 0.02,
+        window: int = 2000,
+        error_window: int = 100,
+    ):
+        self.cap, self.reserve, self.growth = cap, reserve, growth
+        self.quantile, self.min_margin = quantile, min_margin
+        self.model = MemoryPredictor(cap, window)
+        self.ratios: deque[float] = deque(maxlen=error_window)
+        self.max_features = np.zeros(len(FEATURES))  # in the model's window
+        self.n_oom = 0
+
+    @property
+    def limit(self) -> float:
+        return self.cap * (1 - self.reserve)
+
+    @property
+    def margin(self) -> float:
+        if not self.ratios:
+            return self.min_margin
+        return max(self.min_margin, float(np.quantile(self.ratios, self.quantile)) - 1)
+
+    def predict(self, features: np.ndarray) -> float:
+        """Predicted peak with the margin; inf if that would extrapolate (or nothing is known)."""
+        if not self.model.fitted or (features > self.growth * self.max_features).any():
+            return float("inf")
+        return self.model.predict(features) * (1 + self.margin)
+
+    def observe(self, features: np.ndarray, peak: float):
+        features = np.asarray(features, dtype=np.float64)
+        if self.model.fitted:
+            pred = self.model.predict(features)
+            if pred > 0:
+                self.ratios.append(peak / pred)
+        self.model.observe(features, peak)
+        self.max_features = self.model.max_features()
+
+    def observe_oom(self, features: np.ndarray):
+        self.n_oom += 1
+        self.observe(features, self.cap)
 
 
 class SizeBucketBatchSampler:

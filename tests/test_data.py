@@ -279,3 +279,50 @@ def test_memory_predictor_forgets_old_observations():
             p.observe(f, _true_peak(f, scale * w))
     f = batch_features(sz, rng.choice(len(sz), size=10, replace=False))
     assert abs(p.predict(f) / _true_peak(f, 3 * w) - 1) < 0.01
+
+
+def test_memory_budget_starts_with_single_structures_and_never_extrapolates():
+    from gpuq.batching import MemoryBudget, batch_features
+
+    sz = _random_sizes()
+    budget = MemoryBudget(cap=1e10)
+    f1 = batch_features(sz, [0])
+    assert budget.predict(f1) == float("inf")  # nothing measured: only single structures
+    budget.observe(f1, 3e8)
+    assert np.isfinite(budget.predict(f1))
+    # one measurement fits anything (e.g. all of it in the constant), yet a batch far beyond it
+    # is refused rather than predicted cheap
+    assert budget.predict(batch_features(sz, range(50))) == float("inf")
+
+
+def test_memory_budget_fills_close_to_the_cap_in_closed_loop():
+    from gpuq.batching import FEATURES, MemoryBudget, SizeBucketBatchSampler, batch_features
+
+    sz = _random_sizes(5000)
+    rng = np.random.default_rng(3)
+    w = np.zeros(len(FEATURES))
+    w[FEATURES.index("assembly")] = 16.0
+    w[FEATURES.index("bloch")] = 40.0
+    w[FEATURES.index("bonds")] = 8e4
+    w[FEATURES.index("eigh_n2_le32")] = 150.0
+    w[FEATURES.index("eigh_n1_le64")] = w[FEATURES.index("eigh_n1_le128")] = 2e4
+    w[FEATURES.index("eigh_n1_gt128")] = 2e4
+    cap = 8e9
+    budget = MemoryBudget(cap)
+    s = SizeBucketBatchSampler(sz, budget, max_batch=10**6)
+    fills = []
+    for _ in range(3):
+        for b in s:
+            f = batch_features(sz, b)
+            peak = _true_peak(f, w, c=3e8) * rng.uniform(0.97, 1.03)
+            if peak > cap:
+                budget.observe_oom(f)
+            else:
+                budget.observe(f, peak)
+            fills.append(peak / cap)
+    late = np.array(fills[len(fills) // 2 :])
+    assert budget.n_oom <= 2  # only while learning, if at all
+    assert (late <= 1).all()
+    # batches end within each segment and some structures are large on their own, so not every
+    # batch can be full; the bulk should be close to the usable 90%
+    assert np.median(late) > 0.75
