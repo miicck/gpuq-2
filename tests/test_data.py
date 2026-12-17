@@ -330,3 +330,17 @@ def test_memory_budget_fills_close_to_the_cap_in_closed_loop():
     # batches end within each segment and some structures are large on their own, so not every
     # batch can be full; the bulk should be close to the usable 90%
     assert np.median(late) > 0.75
+
+
+def test_memory_budget_uses_its_prior_until_it_has_measured_anything():
+    from gpuq.batching import MemoryBudget, batch_features
+
+    sz = _random_sizes()
+    train = MemoryBudget(cap=1e10)
+    for b in ([0], [1], [0, 1]):
+        train.observe(batch_features(sz, b), 3e8 * len(b))
+    val = MemoryBudget(cap=1e10, prior=train)
+    f = batch_features(sz, [0, 1])
+    assert val.predict(f) == train.predict(f)
+    val.observe(f, 1e8)
+    assert val.predict(f) < train.predict(f)

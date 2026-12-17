@@ -134,9 +134,12 @@ def memory_meter(device: torch.device, fraction: float) -> GpuMemory | None:
     return GpuMemory(device, fraction) if device.type == "cuda" else None
 
 
-def make_budget(meter: GpuMemory | None):
-    """A predictor for batches: filling the meter's cap, or CPU_BATCH structures without one."""
-    return MemoryBudget(meter.cap) if meter is not None else StructureCap(CPU_BATCH)
+def make_budget(meter: GpuMemory | None, prior: MemoryBudget | None = None):
+    """
+    A predictor for batches: filling the meter's cap (using `prior`'s predictions until it has
+    measured anything), or CPU_BATCH structures without a meter.
+    """
+    return MemoryBudget(meter.cap, prior=prior) if meter is not None else StructureCap(CPU_BATCH)
 
 
 def run_budgeted(loader, fn, device, meter: GpuMemory | None):
@@ -343,9 +346,11 @@ def main():
     val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     # Batches fill the memory cap by models of their peak learned during the run: one for
-    # training steps, one for validation (no gradients, so larger batches)
+    # training steps, one for validation (no gradients, so larger batches; it starts from
+    # training's predictions, which overestimate it)
     meter = memory_meter(device, a.gpu_mem_fraction)
-    train_budget, val_budget = make_budget(meter), make_budget(meter)
+    train_budget = make_budget(meter)
+    val_budget = make_budget(meter, prior=train_budget if meter is not None else None)
     loader_args = dict(neighbors=cfg.neighbors, basis=model.element_basis, workers=a.workers)
     train_dl = make_loader(
         train_ds, shuffle=True, seed=a.seed, predictor=train_budget, **loader_args

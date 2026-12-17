@@ -123,13 +123,15 @@ class MemoryPredictor:
     non-negative. c covers what every batch pays (weights, gradients, optimiser state); the
     fit decides which features matter, so nothing about the model's memory use is assumed beyond
     the list of features. Fitted by non-negative least squares on relative errors (the budget is
-    relative) over the last `window` observations: refitted on each of the first `refit_every`
-    and on every `refit_every`-th after that. The window is long because memory use doesn't
+    relative) over the last `window` observations: refitted on each of the first `refit_all`
+    (while batches are still growing, and the fit is cheap) and on every `refit_every`-th after. The window is long because memory use doesn't
     change within a run, and rarely seen kinds of batch (e.g. uncommon N) must stay in the fit.
     """
 
-    def __init__(self, limit: float, window: int = 2000, refit_every: int = 10):
-        self.limit, self.refit_every = limit, refit_every
+    def __init__(
+        self, limit: float, window: int = 2000, refit_every: int = 10, refit_all: int = 200
+    ):
+        self.limit, self.refit_every, self.refit_all = limit, refit_every, refit_all
         self._obs: deque[tuple[np.ndarray, float]] = deque(maxlen=window)
         self._n = 0
         self._max = np.zeros(len(FEATURES))
@@ -143,7 +145,7 @@ class MemoryPredictor:
         features = np.asarray(features, dtype=np.float64)
         self._obs.append((features, float(peak)))
         self._n += 1
-        if self._n <= self.refit_every or self._n % self.refit_every == 0:
+        if self._n <= self.refit_all or self._n % self.refit_every == 0:
             self._fit()
 
     def max_features(self) -> np.ndarray:
@@ -181,6 +183,8 @@ class MemoryBudget:
       grow geometrically as they are measured, so the fit only predicts near what it has seen.
       The same holds for an eigensolve band of N not seen before.
     - `observe_oom`: a batch that ran out of memory counts as a peak at the cap.
+    - `prior`: another budget whose predictions are used until this one has measured anything,
+      e.g. training's for validation (no gradients, so the same batch takes less memory).
     """
 
     def __init__(
@@ -192,8 +196,9 @@ class MemoryBudget:
         min_margin: float = 0.02,
         window: int = 2000,
         error_window: int = 100,
+        prior: "MemoryBudget | None" = None,
     ):
-        self.cap, self.reserve, self.growth = cap, reserve, growth
+        self.cap, self.reserve, self.growth, self.prior = cap, reserve, growth, prior
         self.quantile, self.min_margin = quantile, min_margin
         self.model = MemoryPredictor(cap, window)
         self.ratios: deque[float] = deque(maxlen=error_window)
@@ -207,6 +212,8 @@ class MemoryBudget:
 
     def predict(self, features: np.ndarray) -> float:
         """Predicted peak with the margin; inf if that would extrapolate (or nothing is known)."""
+        if not self.model.fitted and self.prior is not None:
+            return self.prior.predict(features)
         if not self.model.fitted or (features > self.growth * self.max_features).any():
             return float("inf")
         return self.model.predict(features) * (1 + self.margin)
@@ -239,7 +246,9 @@ class SizeBucketBatchSampler:
     on its own gets a batch of its own.
 
     Pools and segments hold about `pool` and `segment` batches' worth of structures, by a running
-    mean of batch size (starting at `mean_batch`), so neither caps how large batches get.
+    mean of batch size, so neither caps how large batches get. The mean is floored at
+    `mean_batch`: otherwise a run of small batches (e.g. while a MemoryBudget is still learning)
+    shrinks segments, which keeps batches small.
     """
 
     def __init__(
@@ -248,13 +257,13 @@ class SizeBucketBatchSampler:
         predictor: Predictor,
         shuffle: bool = True,
         pool: int = 100,
-        segment: int = 8,
+        segment: int = 16,
         seed: int = 0,
         mean_batch: float = 32.0,
     ):
         self.sizes, self.predictor = sizes, predictor
         self.shuffle, self.seed, self.pool, self.segment = shuffle, seed, pool, segment
-        self.mean_batch = mean_batch
+        self.mean_batch = self.min_mean = mean_batch
         self.epoch = 0
         # an estimate (batch sizes may change during the epoch): DataLoader and logging use it
         self._len = sum(1 for _ in self._batches(np.random.default_rng(seed)))
@@ -276,8 +285,8 @@ class SizeBucketBatchSampler:
         order = rng.permutation(len(sz)) if self.shuffle else np.arange(len(sz))
         c = 0
         while c < len(order):
-            n_pool = max(1, round(self.pool * self.mean_batch))
-            n_seg = max(1, round(self.segment * self.mean_batch))
+            mean = max(self.mean_batch, self.min_mean)
+            n_pool, n_seg = round(self.pool * mean), round(self.segment * mean)
             idx = order[c : c + n_pool]
             c += n_pool
             idx = idx[np.lexsort((sz.n_k[idx], sz.n_orb[idx]))]
