@@ -110,3 +110,14 @@ def test_summarize_sums_degenerate_modes_and_drops_unstable_structures():
     assert len(groups.filter(pl.col("id") == "b")) == 2  # the imaginary mode is left out
     assert totals["id"].to_list() == ["a"]  # b is unstable
     np.testing.assert_allclose(totals["lambda_tb"].to_numpy(), [1.2])
+
+
+def test_stored_smearing_matches_within_tolerance():
+    from gpuq.epc import RY_EV
+    from gpuq.epc_compare import stored_smearing
+
+    smear = 0.005 * np.arange(1, 11)
+    i, ev = stored_smearing(smear, 0.27)
+    assert i == 3 and abs(ev - 0.02 * RY_EV) < 1e-12
+    assert stored_smearing(smear, 0.68)[0] == 9
+    assert stored_smearing(smear, 0.1) is None  # between 0.068 and 0.136 eV

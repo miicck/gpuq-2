@@ -117,8 +117,8 @@ differentiation on a q-commensurate supercell. Each bond's adaptive range is hel
 it has no derivative in a degenerate neighbour shell. Modes below 20 cm⁻¹ are neglected, as in QE.
 
 ```bash
-# DFT phonons fed to the model, on held-out structures; compares at the 0.02 Ry smearing
-uv run gpuq-epc runs/my-run/best.pt --limit 100 --smearing-index 3 --k-spacing 0.15
+# DFT phonons fed to the model, on held-out structures; compares at the 0.02 Ry (0.272 eV) smearing
+uv run gpuq-epc runs/my-run/best.pt --limit 100 --smearing 0.272 --k-spacing 0.15
 ```
 
 `gpuq-epc` writes `lambda_qnu.parquet` (DFT and TB λ_qν of every q and mode), `metrics.json`

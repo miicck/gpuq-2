@@ -181,11 +181,33 @@ def degenerate_groups(freqs: np.ndarray, tol: float = 1.0) -> np.ndarray:
     return labels
 
 
-def compare_record(model, rec: dict, smearing_index: int, k_spacing: float, e_fermi: float):
-    """Rows (one per q, mode) of DFT and TB lambda_{q nu} for one calculation."""
-    from gpuq.epc import RY_EV, epc_lambda
+def stored_smearing(smearings_ry: np.ndarray, smearing_ev: float, rtol: float = 0.05):
+    """
+    Index of the stored smearing (Ry) within rtol of smearing_ev (eV), and its value in eV;
+    None if there is none. The stored widths (0.005 Ry steps) are >10% apart, so at most one
+    matches.
+    """
+    from gpuq.epc import RY_EV
 
-    sigma = rec["smearings"][smearing_index] * RY_EV
+    stored = np.asarray(smearings_ry, dtype=np.float64) * RY_EV
+    i = int(np.argmin(np.abs(stored - smearing_ev)))
+    if abs(stored[i] - smearing_ev) > rtol * smearing_ev:
+        return None
+    return i, float(stored[i])
+
+
+def compare_record(model, rec: dict, smearing_ev: float, k_spacing: float, e_fermi: float):
+    """
+    Rows (one per q, mode) of DFT and TB lambda_{q nu} for one calculation, at the stored
+    smearing nearest smearing_ev (see stored_smearing), which the TB sum also uses. No rows if
+    the calculation has no such smearing.
+    """
+    from gpuq.epc import epc_lambda
+
+    found = stored_smearing(rec["smearings"], smearing_ev)
+    if found is None:
+        return []
+    smearing_index, sigma = found
     mesh = k_mesh(rec["lattice"], k_spacing)
     rows = []
     for iq, q in enumerate(rec["q"]):
@@ -212,6 +234,7 @@ def compare_record(model, rec: dict, smearing_index: int, k_spacing: float, e_fe
                     "mode": nu,
                     "group": int(groups[nu]),
                     "freq_cm": rec["freqs"][iq, nu],
+                    "smearing_ev": sigma,
                     "lambda_dft": rec["lam"][iq, smearing_index, nu],
                     "lambda_tb": out["lambda"][nu],
                     "dos_tb": out["dos"],
@@ -313,11 +336,12 @@ def main():
     p.add_argument("--limit", type=int, default=20, help="calculations to compare")
     p.add_argument("--max-atoms", type=int, default=16)
     p.add_argument(
-        "--smearing-index",
-        type=int,
-        default=3,
-        help="which of the stored double-delta smearings to compare at (0.005 Ry steps from "
-        "0.005; default 3, 0.02 Ry); the TB Fermi-surface sum uses the same width",
+        "--smearing",
+        type=float,
+        default=0.272,
+        help="double-delta smearing (eV) to compare at: the DFT lambdas are stored at 0.005 Ry "
+        "(0.068 eV) steps from 0.005 to 0.05 Ry (0.68 eV), and the one within 5%% of this is "
+        "used, by the TB Fermi-surface sum too (default: 0.02 Ry)",
     )
     p.add_argument(
         "--k-spacing",
@@ -335,6 +359,14 @@ def main():
     p.add_argument("--out", default=None, help="default: <checkpoint dir>/epc")
     p.add_argument("--seed", type=int, default=0, help="which calculations --limit picks")
     a = p.parse_args()
+    from gpuq.epc import RY_EV
+
+    available = 0.005 * RY_EV * np.arange(1, 11)
+    if stored_smearing(available / RY_EV, a.smearing) is None:
+        p.error(
+            f"--smearing {a.smearing} eV is not within 5% of a stored one: "
+            + ", ".join(f"{v:.3f}" for v in available)
+        )
 
     device = setup_device()
     model, ck = load_checkpoint(a.checkpoint, device)
@@ -356,7 +388,7 @@ def main():
     print(f"{len(recs)} calculations")
     rows = []
     for rec in tqdm(recs, desc="EPC", unit="calc"):
-        rows += compare_record(model, rec, a.smearing_index, a.k_spacing, a.e_fermi)
+        rows += compare_record(model, rec, a.smearing, a.k_spacing, a.e_fermi)
         if device.type == "cuda":
             torch.cuda.empty_cache()
     df = pl.DataFrame(rows)
@@ -365,7 +397,7 @@ def main():
     metrics.update(
         {
             "split": a.split,
-            "smearing_ry": float(recs[0]["smearings"][a.smearing_index]) if recs else None,
+            "smearing_ev": float(df["smearing_ev"][0]) if len(df) else None,
             "k_spacing": a.k_spacing,
             "e_fermi": a.e_fermi,
         }
