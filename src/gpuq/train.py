@@ -13,6 +13,7 @@ import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, slice_batch, to_device
 from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
+from gpuq.memory import MemoryPlanner
 from gpuq.model import ModelConfig, TightBindingModel
 
 BATCH_LOG = "batches.csv"
@@ -100,17 +101,14 @@ def _cli_type(default):
     return _parse_bool if isinstance(default, bool) else type(default)
 
 
-def setup_device(mem_fraction: float) -> torch.device:
+def setup_device() -> torch.device:
     """
-    CUDA if available, capped at `mem_fraction` of the GPU so an underestimated batch fails
-    loudly instead of taking memory from other jobs sharing the card. Expandable segments reduce
-    fragmentation from the ever-changing batch shapes. Call before anything touches CUDA.
+    CUDA if available. Expandable segments reduce fragmentation from the ever-changing batch
+    shapes. Call before anything touches CUDA. GPU use is not capped: --gpu-mem-fraction is the
+    target batches are split to fit (see MemoryPlanner), not a limit.
     """
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if not torch.cuda.is_available():
-        return torch.device("cpu")
-    torch.cuda.set_per_process_memory_fraction(mem_fraction)
-    return torch.device("cuda")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 # Config fields added after checkpoints already existed, with the values that reproduce how
@@ -126,20 +124,43 @@ def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
     return model, ck
 
 
+def eval_chunk(model, batch: dict, idx, loss_fn, device, count_offset: bool = True):
+    """Forward pass and metrics (no gradient) for structures idx of a CPU batch."""
+    with torch.no_grad():
+        S = len(batch["n_atoms"])
+        chunk = to_device(batch if len(idx) == S else slice_batch(batch, idx), device)
+        if count_offset:
+            chunk["n_valence"] = model.valence_electrons(chunk)
+        eps = model(chunk)
+        out = loss_fn(eps, chunk)
+        bm = band_matched_error(eps, chunk, e_lo=loss_fn.e_lo)
+        return chunk, eps, out, bm
+
+
+def eval_chunks(model, loader, loss_fn, device, planner=None, count_offset=True, learn=False):
+    """
+    eval_chunk on every batch of loader, split into chunks by planner (whole batches without
+    one); with learn, each chunk's peak memory trains the planner. Yields (chunk, eps, out, bm).
+    """
+    for batch in loader:
+        st, chunks = planner.plan(batch) if planner else (None, [np.arange(len(batch["ids"]))])
+        for idx in chunks:
+            if learn:
+                planner.begin()
+            res = eval_chunk(model, batch, idx, loss_fn, device, count_offset)
+            if learn:
+                planner.record(st, idx)
+            yield res
+
+
 @torch.no_grad()
-def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
+def evaluate(model, loader, loss_fn, device, planner=None, count_offset: bool = True) -> dict:
     model.eval()
     tot = {"loss": 0.0, "w1": 0.0, "w1_fermi": 0.0, "band_mae": 0.0, "band_rmse": 0.0}
     tot["counted"] = 0.0
     n = n_bm = 0
-    for batch in loader:
-        batch = to_device(batch, device)
-        if count_offset:
-            batch["n_valence"] = model.valence_electrons(batch)
-        eps = model(batch)
-        out = loss_fn(eps, batch)
-        bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
-        S = len(batch["ids"])
+    for chunk, eps, out, bm in eval_chunks(model, loader, loss_fn, device, planner, count_offset):
+        S = len(chunk["ids"])
         tot["loss"] += out["loss"].item() * S
         tot["w1"] += float(out["w1"].sum())
         tot["w1_fermi"] += float(out["w1_fermi"].sum())
@@ -184,9 +205,10 @@ def train_step(
     S = len(batch["n_atoms"])
     n_real_k = int(batch["n_k"].sum())
     loss, n_shifted = 0.0, 0
+    eps = aux = out = None
     per_s = {k: [] for k in ("w1", "w1_fermi", "band_mae", "band_rmse")}
     for idx in chunks:
-        chunk = to_device(batch if len(chunks) == 1 else slice_batch(batch, idx), device)
+        chunk = to_device(batch if len(idx) == S else slice_batch(batch, idx), device)
         if count_offset:
             chunk["n_valence"] = model.valence_electrons(chunk)
         try:
@@ -213,7 +235,9 @@ def train_step(
         per_s["w1_fermi"].append(out["w1_fermi"].detach().float().cpu())
         per_s["band_mae"].append(bm["mae"])
         per_s["band_rmse"].append(bm["rmse"])
+        del chunk, eps, aux, out, chunk_loss, bm  # free before the next chunk's forward
     res = {k: torch.cat(v) for k, v in per_s.items()}
+    res["chunks"] = len(chunks)
     res["loss"] = torch.tensor(loss)
     res["shifted"] = n_shifted / max(n_real_k, 1)
     return res
@@ -231,7 +255,11 @@ def main():
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
     )
     p.add_argument(
-        "--gpu-mem-fraction", type=float, default=0.35, help="hard cap on this process's GPU use"
+        "--gpu-mem-fraction",
+        type=float,
+        default=0.35,
+        help="GPU memory to plan for: batches are split into micro-batches whose peak, predicted "
+        "by a model fitted to measured peaks, fits this fraction (a target, not a hard cap)",
     )
     p.add_argument(
         "--exclude-f-block",
@@ -321,7 +349,7 @@ def main():
     a = p.parse_args()
 
     torch.manual_seed(a.seed)
-    device = setup_device(a.gpu_mem_fraction)
+    device = setup_device()
     os.makedirs(a.out, exist_ok=True)
     # --append: carry the earlier cycles' counters on (offsets added to everything logged)
     step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
@@ -370,6 +398,27 @@ def main():
         ).to(device)
     else:
         loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
+    count_offset = a.band_offset == "count"
+
+    def run_train(batch, chunks, on_chunk):
+        return train_step(
+            model,
+            loss_fn,
+            batch,
+            chunks,
+            device,
+            count_offset=count_offset,
+            overlap_penalty=a.overlap_penalty,
+            on_chunk=on_chunk,
+        )
+
+    # Seed the memory model on validation batches (forward + backward, no step), so the training
+    # batch order does not depend on it
+    planner = MemoryPlanner(model, device, a.gpu_mem_fraction)
+    t_probe = time.time()
+    planner.probe(val_sub_dl, run_train)
+    model.zero_grad(set_to_none=True)
+    print(f"{planner.summary()} (probes {time.time() - t_probe:.0f}s)")
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     total = int(a.epochs * len(train_dl))
     step, best = 0, best0
@@ -426,6 +475,7 @@ def main():
     run_loss = run_w1 = 0.0
     run_n = n_skipped = 0
     run_shifted = 0.0
+    run_chunks = 0
     # throughput in training structures per second, excluding time spent validating:
     # win_* since the last progress line, csv_* since the last log.csv row
     win_structs, win_t0 = 0, time.time()
@@ -433,16 +483,7 @@ def main():
     model.train()
     while progress() < 1:
         for batch in train_dl:
-            chunks = [np.arange(len(batch["n_atoms"]))]
-            out = train_step(
-                model,
-                loss_fn,
-                batch,
-                chunks,
-                device,
-                count_offset=a.band_offset == "count",
-                overlap_penalty=a.overlap_penalty,
-            )
+            out = planner.run_chunks(batch, run_train)
             if out is None:
                 n_skipped += 1
                 continue
@@ -453,6 +494,7 @@ def main():
             run_loss += out["loss"].item()
             run_w1 += float(out["w1"].mean())
             run_shifted += out["shifted"]
+            run_chunks += out["chunks"]
             run_n += 1
             win_structs += len(batch["n_atoms"])
             log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
@@ -469,7 +511,8 @@ def main():
                     + f"({progress():.1%}) ep {step / len(train_dl):.2f} "
                     f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
                     f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
-                    f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
+                    f"chunks/step {run_chunks / run_n:.1f} "
+                    f"peak {planner.take_peak() / 2**30:.1f}GiB"
                     + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
@@ -481,7 +524,8 @@ def main():
                     val_dl if finished else val_sub_dl,
                     loss_fn,
                     device,
-                    count_offset=a.band_offset == "count",
+                    planner,
+                    count_offset=count_offset,
                 )
                 n_val = len(val_ds) if finished else len(val_sub)
                 log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
@@ -512,7 +556,7 @@ def main():
                 )
                 log_file.flush()
                 run_loss = run_w1 = run_shifted = 0.0
-                run_n = csv_structs = 0
+                run_n = run_chunks = csv_structs = 0
                 csv_time = 0.0
                 win_t0 = time.time()  # don't count the validation pass
                 save("last.pt", {"val": v})

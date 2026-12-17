@@ -89,7 +89,7 @@ def synthetic_chunks(rng, n, coef):
 
 def test_memory_model_recovers_non_negative_coefficients():
     rng = np.random.default_rng(0)
-    coef = np.array([5e8, 16, 16, 8, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
+    coef = np.array([5e8, 16, 16, 150, 0, 0, 2e4, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
     X, y = synthetic_chunks(rng, 300, coef)
     mm = MemoryModel(refit_every=1000)
     for f, p in zip(X, y):
@@ -103,7 +103,7 @@ def test_memory_model_recovers_non_negative_coefficients():
 
 def test_drift_guard_widens_the_margin_when_peaks_exceed_predictions():
     rng = np.random.default_rng(1)
-    coef = np.array([5e8, 16, 16, 8, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
+    coef = np.array([5e8, 16, 16, 150, 0, 0, 2e4, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
     X, y = synthetic_chunks(rng, 100, coef)
     mm = MemoryModel(margin=0.9, refit_every=10)
     for f, p in zip(X[:50], y[:50]):
@@ -117,7 +117,7 @@ def test_drift_guard_widens_the_margin_when_peaks_exceed_predictions():
 
 def test_plan_chunks_fit_the_budget_and_cover_every_structure_once():
     rng = np.random.default_rng(2)
-    coef = np.array([1e8, 16, 16, 8, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
+    coef = np.array([1e8, 16, 16, 150, 0, 0, 2e4, 0, 4, 4, 8, 0, 4, 0], dtype=np.float64)
     mm = MemoryModel(margin=0.9)
     mm.coef = coef
     st = random_stats(rng)

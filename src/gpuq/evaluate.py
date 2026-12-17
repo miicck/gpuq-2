@@ -8,12 +8,14 @@ import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
-from gpuq.loss import WindowedBandLoss, band_matched_error
-from gpuq.train import load_checkpoint, setup_device
+from gpuq.loss import WindowedBandLoss
+from gpuq.memory import MemoryPlanner
+from gpuq.train import eval_chunk, eval_chunks, load_checkpoint, setup_device
 
 
 @torch.no_grad()
-def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
+def per_structure_metrics(model, ds, loss_fn, device, mem_fraction, max_cost, workers):
+    """Per-structure metrics over ds, in micro-batches planned to fit mem_fraction of the GPU."""
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
     loader = make_loader(
@@ -24,13 +26,17 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
         max_cost=max_cost,
         workers=workers,
     )
-    for batch in loader:
-        batch = to_device(batch, device)
-        batch["n_valence"] = model.valence_electrons(batch)
-        eps = model(batch)
-        out = loss_fn(eps, batch)
-        bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
-        ids += batch["ids"]
+    planner = MemoryPlanner(model, device, mem_fraction)
+
+    def run(batch, chunks, on_chunk):
+        for idx in chunks:
+            eval_chunk(model, batch, idx, loss_fn, device)
+            on_chunk(idx)
+
+    planner.probe(loader, run)
+    print(planner.summary())
+    for chunk, eps, out, bm in eval_chunks(model, loader, loss_fn, device, planner, learn=True):
+        ids += chunk["ids"]
         w1 += out["w1"].tolist()
         w1f += out["w1_fermi"].tolist()
         mae += bm["mae"].tolist()
@@ -151,12 +157,17 @@ def main():
         help="plot DFT on the band path where a DFT k-point (or a symmetry image) is within "
         "this fractional-coordinate distance of a path point",
     )
-    p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
+    p.add_argument(
+        "--gpu-mem-fraction",
+        type=float,
+        default=0.35,
+        help="GPU memory to plan micro-batches for (a target, not a hard cap)",
+    )
     p.add_argument("--max-cost", type=float, default=3e7, help="padded-size budget per batch")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
-    device = setup_device(a.gpu_mem_fraction)
+    device = setup_device()
     model, ck = load_checkpoint(a.checkpoint, device)
     args = ck["args"]
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
@@ -172,7 +183,7 @@ def main():
     )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f, mae, rmse = per_structure_metrics(
-        model, ds, loss_fn, device, a.max_cost, a.workers
+        model, ds, loss_fn, device, a.gpu_mem_fraction, a.max_cost, a.workers
     )
     metrics = {
         "split": a.split,
@@ -193,7 +204,11 @@ def main():
         json.dump(metrics, f, indent=2)
     np.savez(
         os.path.join(out, "per_structure.npz"),
-        ids=ids, w1=w1, w1_fermi=w1f, band_mae=mae, band_rmse=rmse,
+        ids=ids,
+        w1=w1,
+        w1_fermi=w1f,
+        band_mae=mae,
+        band_rmse=rmse,
     )
 
     # Plot structures spread across the error distribution (best -> worst)

@@ -8,8 +8,9 @@ that family times a non-negative coefficient fitted to measured peaks:
     const                weights, optimiser state, CUDA context
     S K N^2              assembled H and S matrices (complex)
     K pairs              per-bond Bloch terms (real orbital pairs of each canonical bond)
-    sum(n_k) N^2         matrices of the eigensolve (real k-points only)
-    sum(n_k) N^3         eigensolver workspace
+    sum(n_k) N^2, N      eigensolve: matrices and workspace (real k-points only), as two pairs
+                         of terms, one for N <= 32 and one for N > 32
+    sum(n_k) N^3         eigensolver workspace, should it ever scale so
     atoms H L            atom features through the network
     edges H L            per-bond messages through the network
     bonds H              bond-integral heads (canonical bonds)
@@ -18,8 +19,14 @@ that family times a non-negative coefficient fitted to measured peaks:
     S B N                band matching (DFT x TB band pairs)
 
 (S structures, K and N the chunk's largest k-mesh and orbital count, B its most DFT bands, H and
-L the network's width and depth.) Terms that are small today are included anyway: if a code
-change makes one of them matter, its coefficient grows instead of needing new code.
+L the network's width and depth.)
+
+The peak is set in the eigensolve, by what is alive then plus the solver's workspace, which
+follows one law for small matrices and another for large ones (measured on an RTX 5090: ~150 B x
+sum(n_k) N^2 for N <= 32, presumably cuSOLVER's batched Jacobi solver, and ~20 kB x sum(n_k) N
+above). So each size range has its own terms: one sum over both was off by up to 30%, split by
+~8%. Terms that are small today are included anyway: if a code change makes one of them matter,
+its coefficient grows instead of needing new code.
 """
 
 import warnings
@@ -29,11 +36,16 @@ import numpy as np
 import torch
 from scipy.optimize import nnls
 
+SMALL_N = 32  # matrix size up to which the eigensolve's memory follows its small-matrix law
+
 TERMS = (
     "const",
     "SKN2",
     "Kpairs",
-    "nkN2",
+    "nkN2_small",
+    "nkN_small",
+    "nkN2_large",
+    "nkN_large",
     "nkN3",
     "atomsHL",
     "edgesHL",
@@ -75,12 +87,16 @@ def chunk_features(stats: dict, idx, hidden: int, layers: int) -> np.ndarray:
     S, K = len(idx), float(nk.max())
     N, B = float(stats["n_orb"][idx].max()), float(stats["n_bands"][idx].max())
     sum_nk = float(nk.sum())
+    small, large = float(N <= SMALL_N), float(N > SMALL_N)
     return np.array(
         [
             1.0,
             S * K * N * N,
             K * float(stats["pairs"][idx].sum()),
-            sum_nk * N * N,
+            small * sum_nk * N * N,
+            small * sum_nk * N,
+            large * sum_nk * N * N,
+            large * sum_nk * N,
             sum_nk * N**3,
             float(stats["n_atoms"][idx].sum()) * hidden * layers,
             float(stats["edges"][idx].sum()) * hidden * layers,
@@ -192,3 +208,99 @@ def plan_chunks(
         cur.append(int(i))
     chunks.append(np.sort(cur))
     return chunks
+
+
+class MemoryPlanner:
+    """
+    Splits batches into chunks that fit `mem_fraction` of the GPU, by a MemoryModel fitted to
+    the peaks of chunks it measures: first a few probes (`probe`), then, with `learn`, every
+    chunk run through `run_chunks`. The fraction is a planning target, not a hard cap: a chunk
+    may overshoot its prediction (the drift guard then widens the margin). On the CPU every
+    batch is one chunk and nothing is measured.
+    """
+
+    def __init__(self, model, device, mem_fraction: float, margin: float = 0.9):
+        self.orbitals_per_z = model.orbital_mask.sum(-1).cpu()
+        self.hidden, self.layers = model.cfg.hidden, model.cfg.n_layers
+        self.cuda = torch.device(device).type == "cuda"
+        self.memory = MemoryModel(margin=margin) if self.cuda else None
+        self.budget, self.max_peak = None, 0.0
+        if self.cuda:
+            total = torch.cuda.get_device_properties(torch.device(device)).total_memory
+            self.budget = mem_fraction * total
+
+    def stats(self, batch: dict) -> dict:
+        return structure_stats(batch, self.orbitals_per_z)
+
+    def features(self, stats: dict, idx) -> np.ndarray:
+        return chunk_features(stats, idx, self.hidden, self.layers)
+
+    def plan(self, batch: dict) -> tuple[dict, list[np.ndarray]]:
+        st = self.stats(batch)
+        return st, plan_chunks(st, self.hidden, self.layers, self.memory, self.budget)
+
+    def run_chunks(self, batch: dict, run, learn: bool = True):
+        """
+        Plan `batch` and call run(batch, chunks, on_chunk); with learn, each chunk's peak is
+        recorded, so run must call on_chunk(idx) after each chunk. Returns run's result.
+        """
+        st, chunks = self.plan(batch)
+        if not (learn and self.cuda):
+            return run(batch, chunks, None)
+        self.begin()
+        return run(batch, chunks, lambda idx: (self.record(st, idx), self.begin()))
+
+    def begin(self) -> None:
+        """Start measuring a chunk's peak."""
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats()
+
+    def record(self, stats: dict, idx) -> float:
+        """Record the peak since begin() as chunk idx's; returns it (bytes; 0 on the CPU)."""
+        if not self.cuda:
+            return 0.0
+        peak = torch.cuda.max_memory_allocated()
+        self.memory.add(self.features(stats, idx), peak)
+        self.max_peak = max(self.max_peak, peak)
+        return peak
+
+    def take_peak(self) -> float:
+        """The largest peak recorded since the last call (bytes)."""
+        p, self.max_peak = self.max_peak, 0.0
+        return p
+
+    def probe(self, batches, run, n_batches: int = 8) -> None:
+        """
+        Seed the fit: from `n_batches` batches spread across `batches` (a loader), chunks of the
+        1, 2, 4, ... largest structures, each run by run(batch, [idx], on_chunk) and measured,
+        until a chunk's peak passes half the budget or it is the whole batch.
+        """
+        if not self.cuda:
+            return
+        n = len(batches)
+        pick = set(np.linspace(0, n - 1, min(n_batches, n)).round().astype(int).tolist())
+        for b, batch in enumerate(batches):
+            if b not in pick:
+                continue
+            st = self.stats(batch)
+            order = np.lexsort((st["n_k"], st["n_orb"]))
+            size = 1
+            while True:
+                idx = np.sort(order[-size:])
+                peak = []
+                self.begin()
+                run(batch, [idx], lambda i, st=st, peak=peak: peak.append(self.record(st, i)))
+                if not peak or peak[-1] > 0.5 * self.budget or size >= len(order):
+                    break
+                size = min(2 * size, len(order))
+
+    def summary(self) -> str:
+        m = self.memory
+        if m is None or m.coef is None:
+            return "memory model: none (one chunk per batch)"
+        X, y = np.array(m.X), np.array(m.y)
+        err = np.abs(X @ m.coef / y - 1)
+        return (
+            f"memory model: {len(y)} chunks, budget {self.budget / 2**30:.2f}GiB x margin "
+            f"{m.margin:.2f}, fit error mean {err.mean():.1%} max {err.max():.1%}"
+        )
