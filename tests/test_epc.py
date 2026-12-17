@@ -3,7 +3,10 @@ import pytest
 import torch
 
 from gpuq.epc import (
+    bloch_eigh,
     build_supercell,
+    coupling,
+    epc_lambda,
     parameter_response,
     perturbation_matrices,
     structure_batch,
@@ -82,3 +85,55 @@ def test_perturbation_matches_supercell_finite_difference(model, q):
             expect = fd[0] + 1j * fd[1]
             assert np.abs(expect).max() > 1e-3  # not vacuous
             np.testing.assert_allclose(dH[p], expect, atol=1e-6)
+
+
+def test_q0_diagonal_coupling_is_band_derivative(model):
+    """Hellmann-Feynman: g_nn(k, 0) = d e_nk / du (bond list fixed)."""
+    q = np.zeros(3)
+    batch = structure_batch(model, FRAC, LATTICE, Z)
+    k = torch.tensor([[0.13, -0.21, 0.32]], dtype=torch.float64)
+    resp = parameter_response(model, FRAC, LATTICE, Z, q)
+    with torch.no_grad():
+        tb = model.tb_parameters(batch)
+    g = coupling(model, batch, tb, resp, k, q)["g"][:, 0]
+    e0 = bloch_eigh(model, batch, tb, k)[0][0]
+    nondeg = torch.ones_like(e0, dtype=torch.bool)
+    gaps = (e0[1:] - e0[:-1]).abs() < 1e-4
+    nondeg[1:] &= ~gaps
+    nondeg[:-1] &= ~gaps
+    h = 1e-5
+    for p in range(3 * len(Z)):
+        e = []
+        for sgn in (1, -1):
+            u = torch.zeros(len(Z), 3, dtype=torch.float64)
+            u[p // 3, p % 3] = sgn * h
+            b = dict(batch, edge_vec=batch["edge_vec"] + u[batch["edge_j"]] - u[batch["edge_i"]])
+            with torch.no_grad():
+                e.append(bloch_eigh(model, b, model.tb_parameters(b), k)[0][0])
+        fd = (e[0] - e[1]) / (2 * h)
+        diag = torch.diagonal(g[p]).real
+        assert fd[nondeg].abs().max() > 1e-3
+        torch.testing.assert_close(diag[nondeg], fd[nondeg], atol=1e-6, rtol=1e-6)
+        assert torch.diagonal(g[p]).imag.abs().max() < 1e-8
+
+
+def test_lambda_follows_atoms_moved_to_other_cells(model):
+    q = np.array([1 / 3, 0.0, 0.5])
+    rng = np.random.default_rng(0)
+    modes = rng.normal(size=(2, 2, 3)) + 1j * rng.normal(size=(2, 2, 3))
+    modes /= np.linalg.norm(modes.reshape(2, -1), axis=1)[:, None, None]
+    freqs = np.array([200.0, 400.0])
+    kw = dict(mesh=(3, 3, 2), sigma=1.0)
+    ref = epc_lambda(model, FRAC, LATTICE, Z, q, freqs, modes, **kw)
+    assert ref["lambda"].min() > 0 and ref["dos"] > 0
+    # atom 1 one cell over: same physical mode, its phase moved by exp(2 pi i q.m)
+    m = np.array([1, -2, 1])
+    frac = FRAC.copy()
+    frac[1] += m
+    moved = modes.copy()
+    moved[:, 1] *= np.exp(2j * np.pi * q @ m)
+    out = epc_lambda(model, frac, LATTICE, Z, q, freqs, moved, **kw)
+    np.testing.assert_allclose(out["lambda"], ref["lambda"], rtol=1e-8)
+    # and the unmoved phase is a different mode (the test is not vacuous)
+    wrong = epc_lambda(model, frac, LATTICE, Z, q, freqs, modes, **kw)
+    assert np.abs(wrong["lambda"] - ref["lambda"]).max() > 1e-3 * ref["lambda"].max()

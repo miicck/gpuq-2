@@ -170,3 +170,167 @@ def perturbation_matrices(
         diag = torch.diagonal(M, dim1=-2, dim2=-1)
         diag[..., row[ia, oa]] += d.unsqueeze(1)
     return M
+
+
+# ---------------------------------------------------------------------------------------------
+# Coupling matrix elements and lambda
+# ---------------------------------------------------------------------------------------------
+
+# hbar^2 / (amu Angstrom^2) in eV: sqrt(HBAR2_AMU_A2 / (2 M hbar w)) is the zero-point amplitude
+HBAR2_AMU_A2 = 4.180159e-3
+CM1_EV = 1.239841984e-4  # 1 cm^-1 as an energy (eV)
+RY_EV = 13.605693122994
+
+
+def generalized_eigh(H: torch.Tensor, S: torch.Tensor | None, floor: float = 0.1):
+    """
+    Eigenpairs of H c = e S c: (e (..., N), c (..., N, N)) with c^H S c = 1 (columns). S as
+    in model.generalized_eigvalsh: shifted up to `floor` if its smallest eigenvalue is below.
+    """
+    if S is None:
+        return torch.linalg.eigh(H)
+    lam_min = torch.linalg.eigvalsh(S)[..., 0]
+    shift = (floor - lam_min).clamp(min=0)
+    eye = torch.eye(S.shape[-1], dtype=S.dtype, device=S.device)
+    S = S + shift[..., None, None] * eye
+    L = torch.linalg.cholesky(S)
+    Y = torch.linalg.solve_triangular(L, H, upper=False)
+    Hp = torch.linalg.solve_triangular(L, Y.conj().transpose(-1, -2), upper=False)
+    e, y = torch.linalg.eigh(0.5 * (Hp + Hp.conj().transpose(-1, -2)))
+    c = torch.linalg.solve_triangular(L.conj().transpose(-1, -2), y, upper=True)  # L^-H y
+    return e, c
+
+
+@torch.no_grad()
+def bloch_eigh(model, batch: dict, tb: dict, kfrac: torch.Tensor):
+    """Bands and S-orthonormal eigenvectors at kfrac (K, 3) of the single-structure batch."""
+    layout = model.layout(batch)
+    kf = kfrac.to(batch["edge_vec"].dtype).unsqueeze(0)
+    H = model.hamiltonian(batch, tb, kf, layout)[0]
+    S = model.overlap(batch, tb, kf, layout)[0] if "overlap_blocks" in tb else None
+    return generalized_eigh(H, S, model.cfg.overlap_floor)
+
+
+def gaussian(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    return torch.exp(-((x / sigma) ** 2)) / (math.sqrt(math.pi) * sigma)
+
+
+@torch.no_grad()
+def coupling(model, batch, tb, resp, k: torch.Tensor, q) -> dict:
+    """
+    Bare matrix elements g_p(k, q)_{mn} = <m, k+q| dH_p - eps dS_p |n, k> (P, K, N, N) of the
+    displacement patterns p (eV / Angstrom), with eps the mean of the two band energies (both
+    are at E_F where it matters). Also the bands "e_k", "e_kq" (K, N).
+    """
+    kq = k + torch.as_tensor(q, dtype=k.dtype, device=k.device)
+    e_k, c_k = bloch_eigh(model, batch, tb, k)
+    e_kq, c_kq = bloch_eigh(model, batch, tb, kq)
+    M = perturbation_matrices(model, batch, resp, k, "blocks")
+    if "overlap_blocks" in resp:
+        dS = perturbation_matrices(model, batch, resp, k, "overlap_blocks")
+        g_H = c_kq.conj().transpose(-1, -2) @ M @ c_k
+        g_S = c_kq.conj().transpose(-1, -2) @ dS @ c_k
+        eps = 0.5 * (e_kq.unsqueeze(-1) + e_k.unsqueeze(-2))
+        g = g_H - eps * g_S
+    else:
+        g = c_kq.conj().transpose(-1, -2) @ M @ c_k
+    return {"g": g, "e_k": e_k, "e_kq": e_kq}
+
+
+def monkhorst_pack(mesh) -> np.ndarray:
+    """Gamma-centred uniform mesh (prod(mesh), 3) of fractional k-points."""
+    grids = np.meshgrid(*[np.arange(m) / m for m in mesh], indexing="ij")
+    return np.stack([g.ravel() for g in grids], axis=1)
+
+
+def atomic_masses(z) -> np.ndarray:
+    from ase.data import atomic_masses as table
+
+    return table[np.asarray(z)]
+
+
+def modes_from_displacements(u: np.ndarray, masses: np.ndarray) -> np.ndarray:
+    """
+    Dynamical-matrix eigenvectors e (n_modes, n_atoms, 3), unit norm, from displacement
+    patterns u (as matdyn writes them): e_kappa is proportional to sqrt(M_kappa) u_kappa.
+    """
+    e = np.asarray(u) * np.sqrt(np.asarray(masses))[None, :, None]
+    return e / np.linalg.norm(e.reshape(len(e), -1), axis=1)[:, None, None]
+
+
+@torch.no_grad()
+def epc_lambda(
+    model,
+    frac,
+    lattice,
+    z,
+    q,
+    freqs_cm: np.ndarray,
+    modes: np.ndarray,
+    mesh=(12, 12, 12),
+    sigma: float = 0.02 * RY_EV,
+    e_fermi: float = 0.0,
+    masses: np.ndarray | None = None,
+    chunk: int = 64,
+) -> dict:
+    """
+    Mode-resolved coupling lambda_{q nu} of the TB model:
+
+        lambda_{q nu} = 2 / (N_F w_{q nu}) sum_k w_k sum_mn |g^nu_mn(k, q)|^2
+                        delta(e_{n k}) delta(e_{m k+q}),
+        g^nu = sum_{kappa alpha} sqrt(hbar / (2 M_kappa w)) e^nu_{kappa alpha} g_{kappa alpha},
+
+    on a Gamma-centred k `mesh`, with Gaussian deltas of width `sigma` (eV) about `e_fermi` (eV
+    relative to the DFT Fermi level, which the model's bands are referred to). N_F is the DOS
+    per spin at e_fermi with the same smearing and mesh, so sum_q w_q sum_nu lambda_{q nu} is the
+    lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports it.
+
+    q: fractional (reciprocal-lattice) coordinates, commensurate with a small supercell.
+    freqs_cm (n_modes,): frequencies in cm^-1; modes with w <= 0 get lambda = 0.
+    modes (n_modes, n_atoms, 3) complex: unit dynamical-matrix eigenvectors for the phase
+        convention u_{kappa}(l) = e_kappa exp(2 pi i q.l) of the atoms at `frac` as given (any
+        cell; the phases are moved with the atoms when frac is wrapped into the unit cell).
+    masses: amu (default: standard atomic masses of z).
+
+    Returns "lambda" (n_modes,), "gamma" (n_modes,) (the linewidth, eV), "dos" (N_F, states per
+    eV per spin per cell).
+    """
+    frac = np.asarray(frac, dtype=np.float64)
+    q = np.asarray(q, dtype=np.float64)
+    masses = atomic_masses(z) if masses is None else np.asarray(masses)
+    shift = np.floor(frac)
+    modes = np.asarray(modes) * np.exp(-2j * np.pi * (shift @ q))[None, :, None]
+    frac = frac - shift
+
+    batch = structure_batch(model, frac, lattice, z)
+    dev, dt = batch["edge_vec"].device, batch["edge_vec"].dtype
+    cdt = torch.complex128 if dt == torch.float64 else torch.complex64
+    tb = model.tb_parameters(batch)
+    resp = parameter_response(model, frac, lattice, z, q)
+
+    w = np.asarray(freqs_cm, dtype=np.float64) * CM1_EV  # hbar w, eV
+    ok = w > 0
+    amp = np.zeros(len(w))
+    amp[ok] = np.sqrt(HBAR2_AMU_A2 / (2 * w[ok]))  # sqrt(hbar^2 / 2 hbar w), sqrt(eV) Angstrom
+    # coefficient of pattern p = 3 kappa + alpha in mode nu
+    a = (modes / np.sqrt(masses)[None, :, None]).reshape(len(w), -1) * amp[:, None]
+    a = torch.as_tensor(a, dtype=cdt, device=dev)
+
+    k_all = torch.as_tensor(monkhorst_pack(mesh), dtype=dt, device=dev)
+    wk = 1.0 / len(k_all)
+    dos = 0.0
+    acc = torch.zeros(len(w), dtype=dt, device=dev)
+    for s in range(0, len(k_all), chunk):
+        k = k_all[s : s + chunk]
+        out = coupling(model, batch, tb, resp, k, q)
+        d_k = gaussian(out["e_k"] - e_fermi, sigma)  # (K, N)
+        d_kq = gaussian(out["e_kq"] - e_fermi, sigma)
+        dos += wk * float(d_k.sum())
+        g = torch.einsum("vp,pkmn->vkmn", a, out["g"])
+        acc += wk * torch.einsum("vkmn,km,kn->v", g.abs() ** 2, d_kq, d_k)
+    acc = acc.cpu().numpy()
+    lam = np.zeros(len(w))
+    lam[ok] = 2.0 * acc[ok] / (dos * w[ok])
+    gamma = np.zeros(len(w))
+    gamma[ok] = 2 * np.pi * w[ok] * acc[ok]
+    return {"lambda": lam, "gamma": gamma, "dos": dos}
