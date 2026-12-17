@@ -8,9 +8,10 @@ import shutil
 import time
 from datetime import datetime, timedelta
 
+import numpy as np
 import torch
 
-from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
+from gpuq.data import F_BLOCK, BandDataset, make_loader, slice_batch, to_device
 from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
 
@@ -152,6 +153,69 @@ def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
     res = {k: v / max(n, 1) for k, v in tot.items()}
     for k in ("band_mae", "band_rmse"):
         res[k] = tot[k] / max(n_bm, 1)
+    return res
+
+
+def train_step(
+    model,
+    loss_fn,
+    batch: dict,
+    chunks: list,
+    device,
+    count_offset: bool = True,
+    overlap_penalty: float = 0.0,
+    on_chunk=None,
+) -> dict | None:
+    """
+    Gradients of one training batch, accumulated over micro-batches: forward and backward on
+    each chunk (indices into the CPU batch) in turn. Each chunk's loss, a mean over its
+    structures, is weighted by its share of the batch's structures, and the overlap penalty, a
+    mean over real k-points, by its share of the batch's real k-points, so the accumulated
+    gradient is exactly the full batch's. Grads are zeroed first; the caller clips and steps.
+
+    on_chunk(idx): called after each chunk's backward (e.g. to record its peak memory).
+
+    Returns the batch's loss and per-structure metrics (w1, w1_fermi, band_mae, band_rmse, in
+    the order of the chunks' structures) and "shifted", the fraction of real k-points whose
+    overlap matrix fell below the floor; None if a chunk failed (an eigensolver error or a
+    non-finite loss), in which case the step should be skipped.
+    """
+    model.zero_grad(set_to_none=True)
+    S = len(batch["n_atoms"])
+    n_real_k = int(batch["n_k"].sum())
+    loss, n_shifted = 0.0, 0
+    per_s = {k: [] for k in ("w1", "w1_fermi", "band_mae", "band_rmse")}
+    for idx in chunks:
+        chunk = to_device(batch if len(chunks) == 1 else slice_batch(batch, idx), device)
+        if count_offset:
+            chunk["n_valence"] = model.valence_electrons(chunk)
+        try:
+            eps, aux = model(chunk, return_aux=True)
+            out = loss_fn(eps, chunk)
+            chunk_loss = out["loss"] * (len(idx) / S)
+            if "overlap_min_eig" in aux:
+                # keep every S comfortably positive definite (2 x the hard floor)
+                lam = aux["overlap_min_eig"]
+                lam = lam[torch.isfinite(lam)]  # real k-points only
+                gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
+                chunk_loss = chunk_loss + overlap_penalty * gap.sum() / n_real_k
+                n_shifted += int((lam < model.cfg.overlap_floor).sum())
+        except torch.linalg.LinAlgError:
+            return None
+        if not torch.isfinite(chunk_loss):
+            return None
+        chunk_loss.backward()
+        if on_chunk is not None:
+            on_chunk(idx)
+        loss += chunk_loss.item()
+        bm = band_matched_error(eps.detach(), chunk, e_lo=loss_fn.e_lo)
+        per_s["w1"].append(out["w1"].detach().float().cpu())
+        per_s["w1_fermi"].append(out["w1_fermi"].detach().float().cpu())
+        per_s["band_mae"].append(bm["mae"])
+        per_s["band_rmse"].append(bm["rmse"])
+    res = {k: torch.cat(v) for k, v in per_s.items()}
+    res["loss"] = torch.tensor(loss)
+    res["shifted"] = n_shifted / max(n_real_k, 1)
     return res
 
 
@@ -369,37 +433,28 @@ def main():
     model.train()
     while progress() < 1:
         for batch in train_dl:
-            batch = to_device(batch, device)
-            if a.band_offset == "count":
-                batch["n_valence"] = model.valence_electrons(batch)
-            try:
-                eps, aux = model(batch, return_aux=True)
-                out = loss_fn(eps, batch)
-                if "overlap_min_eig" in aux:
-                    # keep every S comfortably positive definite (2 x the hard floor)
-                    lam = aux["overlap_min_eig"]
-                    lam = lam[torch.isfinite(lam)]  # real k-points only
-                    gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
-                    out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
-                    run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
-            except torch.linalg.LinAlgError:
+            chunks = [np.arange(len(batch["n_atoms"]))]
+            out = train_step(
+                model,
+                loss_fn,
+                batch,
+                chunks,
+                device,
+                count_offset=a.band_offset == "count",
+                overlap_penalty=a.overlap_penalty,
+            )
+            if out is None:
                 n_skipped += 1
                 continue
-            if not torch.isfinite(out["loss"]):
-                n_skipped += 1
-                continue
-            opt.zero_grad(set_to_none=True)
-            out["loss"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
             opt.step()
             sched.step()
             step += 1
             run_loss += out["loss"].item()
             run_w1 += float(out["w1"].mean())
+            run_shifted += out["shifted"]
             run_n += 1
             win_structs += len(batch["n_atoms"])
-            bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
-            out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
             log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
             finished = progress() >= 1
 

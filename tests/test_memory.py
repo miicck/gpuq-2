@@ -139,3 +139,35 @@ def test_without_a_model_or_budget_the_batch_is_one_chunk():
     st = random_stats(np.random.default_rng(3), S=7)
     assert [c.tolist() for c in plan_chunks(st, 320, 7, None, 1e9)] == [list(range(7))]
     assert [c.tolist() for c in plan_chunks(st, 320, 7, MemoryModel(), None)] == [list(range(7))]
+
+
+@pytest.mark.parametrize("loss", ["band", "w1"])
+def test_accumulated_chunk_gradients_equal_the_full_batch_gradient(loss):
+    from gpuq.loss import BandMatchedLoss, WindowedBandLoss
+    from gpuq.train import train_step
+
+    torch.manual_seed(0)
+    # a high overlap floor, so the overlap penalty is active and its weighting is tested too
+    cfg = ModelConfig(basis="auto", n_neighbors=8, hidden=16, n_layers=2, overlap_floor=0.6)
+    m = TightBindingModel(cfg).double()
+    loss_fn = BandMatchedLoss() if loss == "band" else WindowedBandLoss()
+    b = collate(random_samples(6, seed=5), cfg.neighbors)
+    b = {
+        k: (v.double() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in b.items()
+    }
+
+    def grads(chunks, penalty=10.0):
+        out = train_step(m, loss_fn, b, chunks, "cpu", overlap_penalty=penalty)
+        return out, [p.grad.clone() for p in m.parameters() if p.grad is not None]
+
+    full, g_full = grads([np.arange(6)])
+    part, g_part = grads([np.array([0, 2]), np.array([1, 3, 4]), np.array([5])])
+    assert full["loss"] > grads([np.arange(6)], penalty=0.0)[0]["loss"] + 1e-3  # penalty active
+    assert full["shifted"] == part["shifted"]
+    assert torch.allclose(full["loss"], part["loss"], rtol=1e-10)
+    assert len(g_full) == len(g_part)
+    for a, c in zip(g_full, g_part):
+        assert torch.allclose(a, c, rtol=1e-8, atol=1e-12)
+    order = [0, 2, 1, 3, 4, 5]
+    for k in ("w1", "w1_fermi"):
+        assert torch.allclose(full[k][order], part[k], rtol=1e-6)
