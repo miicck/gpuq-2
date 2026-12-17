@@ -131,7 +131,7 @@ class Interaction(nn.Module):
 
     def forward(self, h, rbf, fc, src, dst):
         msg = self.filter(rbf) * fc.unsqueeze(-1) * self.lin_in(h)[src]
-        agg = torch.zeros_like(h).index_add_(0, dst, msg) * self.scale
+        agg = torch.zeros_like(h).index_add(0, dst, msg) * self.scale
         return h + self.update(torch.cat([self.norm(h), agg], dim=-1))
 
 
@@ -198,7 +198,7 @@ class TightBindingModel(nn.Module):
         onsite = self.onsite_head(h)[:, self.orbital_shell]  # (N_atoms, n_orb)
         if self.shift_head is not None:
             S = len(batch["n_atoms"])
-            pooled = h.new_zeros(S, h.shape[1]).index_add_(0, batch["atom_struct"], h)
+            pooled = h.new_zeros(S, h.shape[1]).index_add(0, batch["atom_struct"], h)
             pooled = pooled / batch["n_atoms"].unsqueeze(-1).to(h.dtype)
             onsite = onsite + self.shift_head(pooled)[batch["atom_struct"]]  # rigid shift
 
@@ -219,8 +219,9 @@ class TightBindingModel(nn.Module):
         params = 0.5 * (p_ij + self.bond_sign * p_ji[:, self.bond_perm])
         params = params * fc.unsqueeze(-1)  # smooth decay to the bond's range
         no = self.basis.n_orb
-        V = params.new_zeros(len(params), no * no)
-        V[:, self.bond_pos] = params[:, self.bond_idx]
+        V = params.new_zeros(len(params), no * no).index_copy(
+            1, self.bond_pos, params[:, self.bond_idx]
+        )
         return D @ V.view(-1, no, no) @ D.transpose(1, 2)
 
     # -----------------------------------------------------------------------------------------

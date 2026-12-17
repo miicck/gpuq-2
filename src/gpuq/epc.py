@@ -119,14 +119,15 @@ def parameter_response(model, frac, lattice, z, q) -> dict:
     return response(model, supercell(frac, lattice, z, q, model.cfg.neighbors), q)
 
 
-def response(model, sc: dict, q, coeffs=None, checkpoint: bool = False) -> dict:
+def response(model, sc: dict, q, coeffs=None, checkpoint: bool = False, chunk: int = 8) -> dict:
     """
     parameter_response on a prebuilt `supercell`, differentiable with respect to the model.
 
     coeffs (V, P) complex: the response to V combinations of the patterns instead (e.g. phonon
     modes, see mode_coefficients), in place of the P patterns; it is linear, but this needs
     2 V rather than 2 P forward-mode passes. checkpoint: recompute each pass in the backward
-    pass rather than keep its graph (whose memory would otherwise grow with V).
+    pass rather than keep its graph (whose memory would otherwise grow with V). The passes are
+    vectorised, `chunk` at a time.
     """
     nat, ncell, cell = sc["n_atoms"], sc["ncell"], sc["cell"]
     b = to_model(model, sc["batch"])
@@ -145,16 +146,16 @@ def response(model, sc: dict, q, coeffs=None, checkpoint: bool = False) -> dict:
             out.append(tb["overlap_blocks"][home])
         return tuple(out)
 
-    def derivative(t):
-        return torch.func.jvp(params, (torch.zeros_like(t),), (t,))[1]
+    def derivatives(t):  # (n, n_sc, 3) tangents -> their derivatives, all at once
+        return torch.func.vmap(lambda x: torch.func.jvp(params, (torch.zeros_like(x),), (x,))[1])(t)
 
     if checkpoint:
         from torch.utils.checkpoint import checkpoint as ckpt
 
-        def jvp(t):
-            return ckpt(derivative, t, use_reentrant=False)
+        def jvps(t):
+            return ckpt(derivatives, t, use_reentrant=False)
     else:
-        jvp = derivative
+        jvps = derivatives
 
     # tangent of direction v in cell l: T = sum_p coeffs_vp exp(i theta_l) along p; its complex
     # response is J Re T + i J Im T
@@ -163,20 +164,19 @@ def response(model, sc: dict, q, coeffs=None, checkpoint: bool = False) -> dict:
     coeffs = np.eye(P) if coeffs is None else np.asarray(coeffs).reshape(-1, P)
     kappa = np.arange(n_sc) % nat
     T = coeffs.reshape(-1, nat, 3)[:, kappa] * np.exp(1j * theta)[None, :, None]  # (V, n_sc, 3)
+    parts = np.concatenate([T.real, T.imag])  # (2 V, n_sc, 3)
+    nonzero = np.abs(parts).reshape(len(parts), -1).max(-1) > 1e-14  # Im T = 0 at q = 0, ...
+    if not nonzero.any():
+        raise ValueError("zero displacement directions")
+    t = torch.as_tensor(parts[nonzero], dtype=dt, device=dev)
+    d = [jvps(c) for c in t.split(chunk)]
+    d = [torch.cat(x) for x in zip(*d)]
+    where = torch.as_tensor(np.flatnonzero(nonzero), device=dev)
+    V = len(T)
     resp = []
-    for tv in T:
-        parts = []
-        for part in (tv.real, tv.imag):
-            if np.abs(part).max() < 1e-14:  # e.g. Im T of a pattern at q = 0
-                parts.append(None)
-            else:
-                parts.append(jvp(torch.as_tensor(part, dtype=dt, device=dev)))
-        ref = parts[0] if parts[0] is not None else parts[1]
-        if ref is None:
-            raise ValueError("zero displacement direction")
-        re, im = [p if p is not None else [torch.zeros_like(x) for x in ref] for p in parts]
-        resp.append([torch.complex(r, i) for r, i in zip(re, im)])
-    resp = [torch.stack(r) for r in zip(*resp)]
+    for x in d:
+        full = x.new_zeros(2 * V, *x.shape[1:]).index_copy(0, where, x)
+        resp.append(torch.complex(full[:V], full[V:]))
 
     # bond (i in cell 0) -> (j in cell l_j, supercell offset m): primitive offset l_j + N m
     j_sc = b["edge_j"][home]
@@ -543,7 +543,7 @@ def differentiable_fermi_level(e: torch.Tensor, n_electrons: float, sigma: float
     smeared_fermi_level of the bands e (K, N) as a tensor whose gradient is the implicit one:
     holding the electron count fixed, dE_F = sum delta(e - E_F) de / sum delta(e - E_F).
     """
-    ef = smeared_fermi_level(e.detach().cpu(), n_electrons, sigma)
+    ef = smeared_fermi_level(e.detach(), n_electrons, sigma)
     d = gaussian(e.detach() - ef, sigma)
     return ef + (d * (e - e.detach())).sum() / d.sum().clamp(min=1e-30)
 
