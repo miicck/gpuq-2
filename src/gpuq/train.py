@@ -205,7 +205,6 @@ def train_step(
     S = len(batch["n_atoms"])
     n_real_k = int(batch["n_k"].sum())
     loss, n_shifted = 0.0, 0
-    eps = aux = out = None
     per_s = {k: [] for k in ("w1", "w1_fermi", "band_mae", "band_rmse")}
     for idx in chunks:
         chunk = to_device(batch if len(idx) == S else slice_batch(batch, idx), device)
