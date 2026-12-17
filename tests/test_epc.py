@@ -9,6 +9,8 @@ from gpuq.epc import (
     epc_lambda,
     parameter_response,
     perturbation_matrices,
+    self_consistent_fermi_level,
+    smeared_fermi_level,
     structure_batch,
     supercell_size,
 )
@@ -137,3 +139,28 @@ def test_lambda_follows_atoms_moved_to_other_cells(model):
     # and the unmoved phase is a different mode (the test is not vacuous)
     wrong = epc_lambda(model, frac, LATTICE, Z, q, freqs, modes, **kw)
     assert np.abs(wrong["lambda"] - ref["lambda"]).max() > 1e-3 * ref["lambda"].max()
+
+
+def test_smeared_fermi_level_holds_the_electrons():
+    e = torch.tensor([[-2.0, -1.0, 0.5, 3.0], [-1.5, -0.5, 1.0, 2.5]], dtype=torch.float64)
+    for n, sigma in [(3, 0.3), (4, 0.1), (5.5, 0.5)]:
+        ef = smeared_fermi_level(e, n, sigma)
+        count = float(torch.erfc((e - ef) / sigma).sum()) / 2  # 2 per state, mean over k
+        assert abs(count - n) < 1e-8
+    # cold limit: between the 2nd and 3rd bands
+    assert -0.5 < smeared_fermi_level(e, 4, 0.01) < 0.5
+    with pytest.raises(ValueError):
+        smeared_fermi_level(e, 9, 0.1)
+
+
+def test_self_consistent_fermi_level_is_used(model):
+    q = np.zeros(3)
+    rng = np.random.default_rng(1)
+    modes = rng.normal(size=(1, 2, 3))
+    modes /= np.linalg.norm(modes)
+    kw = dict(mesh=(3, 3, 3), sigma=0.5)
+    ef = self_consistent_fermi_level(model, FRAC, LATTICE, Z, **kw)
+    out = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, e_fermi=None, **kw)
+    assert out["e_fermi"] == ef
+    fixed = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, e_fermi=ef, **kw)
+    np.testing.assert_allclose(out["lambda"], fixed["lambda"])

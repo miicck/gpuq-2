@@ -258,6 +258,53 @@ def modes_from_displacements(u: np.ndarray, masses: np.ndarray) -> np.ndarray:
     return e / np.linalg.norm(e.reshape(len(e), -1), axis=1)[:, None, None]
 
 
+def smeared_fermi_level(
+    e: torch.Tensor, n_electrons: float, sigma: float, tol: float = 1e-10
+) -> float:
+    """
+    The Fermi level (eV) at which Gaussian-smeared occupations 0.5 erfc((e - E_F) / sigma) of
+    the bands e (K, N), on a uniform mesh, hold n_electrons per cell (2 per state), as Quantum
+    ESPRESSO's efermig sets it. Found by bisection.
+    """
+    n_k = e.shape[0]
+    e = e.flatten().double()
+
+    def count(ef):
+        return 2.0 * float(0.5 * torch.erfc((e - ef) / sigma).sum()) / n_k
+
+    lo, hi = float(e.min()) - 10 * sigma, float(e.max()) + 10 * sigma
+    if not count(lo) <= n_electrons <= count(hi):
+        raise ValueError(f"{n_electrons} electrons don't fit in {e.numel() // n_k} bands")
+    while hi - lo > tol:
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if count(mid) < n_electrons else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
+@torch.no_grad()
+def self_consistent_fermi_level(model, frac, lattice, z, mesh, sigma: float) -> float:
+    """
+    The TB model's own Fermi level (eV, relative to the DFT one, its energy zero): Gaussian-
+    smeared (width sigma, eV) on the Gamma-centred k `mesh`, holding the valence electrons its
+    basis describes. Quantum ESPRESSO's elphsum likewise sets E_F for each double-delta smearing
+    on its dense mesh. Raises ValueError if the basis's electron count is unknown.
+    """
+    frac = np.asarray(frac, dtype=np.float64) % 1.0
+    batch = structure_batch(model, frac, lattice, z)
+    n_el = int(model.valence_electrons(batch)[0])
+    if n_el < 0:
+        raise ValueError("the basis's valence electron count is unknown for this structure")
+    tb = model.tb_parameters(batch)
+    k = torch.as_tensor(monkhorst_pack(mesh), dtype=batch["edge_vec"].dtype)
+    e = torch.cat(
+        [
+            bloch_eigh(model, batch, tb, kc.to(batch["edge_vec"].device))[0].cpu()
+            for kc in k.split(256)
+        ]
+    )
+    return smeared_fermi_level(e, n_el, sigma)
+
+
 @torch.no_grad()
 def epc_lambda(
     model,
@@ -269,7 +316,7 @@ def epc_lambda(
     modes: np.ndarray,
     mesh=(12, 12, 12),
     sigma: float = 0.02 * RY_EV,
-    e_fermi: float = 0.0,
+    e_fermi: float | None = 0.0,
     masses: np.ndarray | None = None,
     min_freq_cm: float = 20.0,
     chunk: int = 64,
@@ -284,7 +331,8 @@ def epc_lambda(
     on a Gamma-centred k `mesh`, with Gaussian deltas of width `sigma` (eV) about `e_fermi` (eV
     relative to the DFT Fermi level, which the model's bands are referred to). N_F is the DOS
     per spin at e_fermi with the same smearing and mesh, so sum_q w_q sum_nu lambda_{q nu} is the
-    lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports it.
+    lambda of the Eliashberg function, as Quantum ESPRESSO's elphon reports it. e_fermi=None
+    uses the model's self-consistent Fermi level (see self_consistent_fermi_level).
 
     q: fractional (reciprocal-lattice) coordinates, commensurate with a small supercell.
     freqs_cm (n_modes,): frequencies in cm^-1. Modes below min_freq_cm (imaginary ones
@@ -296,7 +344,7 @@ def epc_lambda(
     masses: amu (default: standard atomic masses of z).
 
     Returns "lambda" (n_modes,), "gamma" (n_modes,) (the linewidth, eV), "dos" (N_F, states per
-    eV per spin per cell).
+    eV per spin per cell), "e_fermi" (eV).
     """
     frac = np.asarray(frac, dtype=np.float64)
     q = np.asarray(q, dtype=np.float64)
@@ -304,6 +352,8 @@ def epc_lambda(
     shift = np.floor(frac)
     modes = np.asarray(modes) * np.exp(-2j * np.pi * (shift @ q))[None, :, None]
     frac = frac - shift
+    if e_fermi is None:
+        e_fermi = self_consistent_fermi_level(model, frac, lattice, z, mesh, sigma)
 
     batch = structure_batch(model, frac, lattice, z)
     dev, dt = batch["edge_vec"].device, batch["edge_vec"].dtype
@@ -336,4 +386,4 @@ def epc_lambda(
     lam[ok] = 2.0 * acc[ok] / (dos * w[ok])
     gamma = np.zeros(len(w))
     gamma[ok] = 2 * np.pi * w[ok] * acc[ok]
-    return {"lambda": lam, "gamma": gamma, "dos": dos}
+    return {"lambda": lam, "gamma": gamma, "dos": dos, "e_fermi": float(e_fermi)}

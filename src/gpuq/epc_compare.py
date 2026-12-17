@@ -196,19 +196,27 @@ def stored_smearing(smearings_ry: np.ndarray, smearing_ev: float, rtol: float = 
     return i, float(stored[i])
 
 
-def compare_record(model, rec: dict, smearing_ev: float, k_spacing: float, e_fermi: float):
+def compare_record(model, rec: dict, smearing_ev: float, k_spacing: float, e_fermi: float | None):
     """
     Rows (one per q, mode) of DFT and TB lambda_{q nu} for one calculation, at the stored
     smearing nearest smearing_ev (see stored_smearing), which the TB sum also uses. No rows if
-    the calculation has no such smearing.
+    the calculation has no such smearing. e_fermi=None: the model's self-consistent Fermi level
+    at that smearing (no rows if its electron count is unknown).
     """
-    from gpuq.epc import epc_lambda
+    from gpuq.epc import epc_lambda, self_consistent_fermi_level
 
     found = stored_smearing(rec["smearings"], smearing_ev)
     if found is None:
         return []
     smearing_index, sigma = found
     mesh = k_mesh(rec["lattice"], k_spacing)
+    if e_fermi is None:
+        try:
+            e_fermi = self_consistent_fermi_level(
+                model, rec["frac"], rec["lattice"], rec["z"], mesh, sigma
+            )
+        except ValueError:
+            return []
     rows = []
     for iq, q in enumerate(rec["q"]):
         out = epc_lambda(
@@ -238,6 +246,7 @@ def compare_record(model, rec: dict, smearing_ev: float, k_spacing: float, e_fer
                     "lambda_dft": rec["lam"][iq, smearing_index, nu],
                     "lambda_tb": out["lambda"][nu],
                     "dos_tb": out["dos"],
+                    "e_fermi_tb": out["e_fermi"],
                 }
             )
     return rows
@@ -351,9 +360,11 @@ def main():
     )
     p.add_argument(
         "--e-fermi",
-        type=float,
+        type=lambda v: None if v == "scf" else float(v),
         default=0.0,
-        help="TB Fermi level, eV relative to the DFT one (the model's energy zero)",
+        help="TB Fermi level: eV relative to the DFT one (the model's energy zero), or 'scf' "
+        "for the model's own, holding its basis's valence electrons at the comparison "
+        "smearing on its k-mesh, as QE's elphsum sets E_F for each smearing (default 0)",
     )
     p.add_argument("--float32", action="store_true", help="run the model in float32")
     p.add_argument("--out", default=None, help="default: <checkpoint dir>/epc")
@@ -399,7 +410,7 @@ def main():
             "split": a.split,
             "smearing_ev": float(df["smearing_ev"][0]) if len(df) else None,
             "k_spacing": a.k_spacing,
-            "e_fermi": a.e_fermi,
+            "e_fermi": "scf" if a.e_fermi is None else a.e_fermi,
         }
     )
     print(json.dumps(metrics, indent=2))
