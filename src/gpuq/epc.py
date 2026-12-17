@@ -180,6 +180,7 @@ def perturbation_matrices(
 HBAR2_AMU_A2 = 4.180159e-3
 CM1_EV = 1.239841984e-4  # 1 cm^-1 as an energy (eV)
 RY_EV = 13.605693122994
+CM1_K = 1.438776877  # 1 cm^-1 as a temperature (K)
 
 
 def generalized_eigh(H: torch.Tensor, S: torch.Tensor | None, floor: float = 0.1):
@@ -389,3 +390,40 @@ def epc_lambda(
     gamma = np.zeros(len(w))
     gamma[ok] = 2 * np.pi * w[ok] * acc[ok]
     return {"lambda": lam, "gamma": gamma, "dos": dos, "e_fermi": float(e_fermi)}
+
+
+def allen_dynes_tc(
+    lam_qnu: np.ndarray,
+    freqs_cm: np.ndarray,
+    q_weights: np.ndarray,
+    mu_star: float = 0.125,
+    min_freq_cm: float = 20.0,
+) -> dict:
+    """
+    Allen-Dynes (modified McMillan) Tc from mode-resolved couplings, as QE's lambda.x gives it:
+
+        Tc = (w_log / 1.2) exp(-1.04 (1 + lambda) / (lambda - mu* (1 + 0.62 lambda))),
+        lambda = sum_q w_q sum_nu lambda_{q nu},
+        w_log = exp(sum_q w_q sum_nu lambda_{q nu} ln w_{q nu} / lambda),
+
+    without the strong-coupling corrections f1 f2. Modes below min_freq_cm (imaginary ones
+    included) are left out, as elphsum neglects them. Tc = 0 where the denominator is not
+    positive (lambda too small to overcome mu*).
+
+    lam_qnu, freqs_cm (cm^-1): (n_q, n_modes); q_weights (n_q,), normalised here.
+
+    Returns "lambda", "omega_log" (K) and "tc" (K).
+    """
+    lam = np.asarray(lam_qnu, dtype=np.float64)
+    f = np.asarray(freqs_cm, dtype=np.float64)
+    w = np.asarray(q_weights, dtype=np.float64)
+    w = (w / w.sum())[:, None]
+    ok = f > min_freq_cm
+    lam_w = np.where(ok, w * lam, 0.0)
+    total = float(lam_w.sum())
+    if total <= 0:
+        return {"lambda": total, "omega_log": float("nan"), "tc": 0.0}
+    w_log = float(np.exp((lam_w * np.log(np.where(ok, f, 1.0))).sum() / total)) * CM1_K
+    d = total - mu_star * (1 + 0.62 * total)
+    tc = w_log / 1.2 * np.exp(-1.04 * (1 + total) / d) if d > 1e-4 else 0.0
+    return {"lambda": total, "omega_log": w_log, "tc": float(tc)}

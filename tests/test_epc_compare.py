@@ -110,6 +110,8 @@ def test_summarize_sums_degenerate_modes_and_drops_unstable_structures():
     assert len(groups.filter(pl.col("id") == "b")) == 2  # the imaginary mode is left out
     assert totals["id"].to_list() == ["a"]  # b is unstable
     np.testing.assert_allclose(totals["lambda_tb"].to_numpy(), [1.2])
+    assert {"omega_log_dft", "tc_dft", "omega_log_tb", "tc_tb"} <= set(totals.columns)
+    assert totals["tc_tb"][0] > totals["tc_dft"][0] > 0  # lambda 1.2 vs 0.6, same frequencies
 
 
 def test_stored_smearing_matches_within_tolerance():
@@ -121,3 +123,21 @@ def test_stored_smearing_matches_within_tolerance():
     assert i == 3 and abs(ev - 0.02 * RY_EV) < 1e-12
     assert stored_smearing(smear, 0.68)[0] == 9
     assert stored_smearing(smear, 0.1) is None  # between 0.068 and 0.136 eV
+
+
+def test_allen_dynes_tc():
+    from gpuq.epc import allen_dynes_tc
+
+    # one q, two modes: lambda = 0.41 split over 300 and 400 cm^-1
+    lam = np.array([[0.2, 0.21, 0.0]])
+    f = np.array([[300.0, 400.0, 10.0]])  # the 10 cm^-1 mode is neglected
+    out = allen_dynes_tc(lam, f, np.array([1.0]), mu_star=0.1)
+    w_log = np.exp((0.2 * np.log(300) + 0.21 * np.log(400)) / 0.41) * 1.438776877
+    assert abs(out["lambda"] - 0.41) < 1e-12 and abs(out["omega_log"] - w_log) < 1e-9
+    expect = w_log / 1.2 * np.exp(-1.04 * 1.41 / (0.41 - 0.1 * (1 + 0.62 * 0.41)))
+    assert abs(out["tc"] - expect) < 1e-9
+    # too weak to beat mu*
+    assert allen_dynes_tc(np.array([[0.1]]), np.array([[300.0]]), np.array([1.0]))["tc"] == 0.0
+    # q weights are normalised
+    two = allen_dynes_tc(np.vstack([lam, lam]), np.vstack([f, f]), np.array([3.0, 1.0]), 0.1)
+    assert abs(two["tc"] - out["tc"]) < 1e-9

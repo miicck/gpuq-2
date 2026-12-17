@@ -126,8 +126,14 @@ it has no derivative in a degenerate neighbour shell. Modes below 20 cm⁻¹ are
 uv run gpuq-epc runs/my-run/best.pt --limit 100 --smearing 0.272 --k-spacing 0.15
 ```
 
-`gpuq-epc` writes `lambda_qnu.parquet` (DFT and TB λ_qν of every q and mode), `metrics.json`
-and `lambda.png` to `<checkpoint dir>/epc/`. The metrics compare groups of degenerate modes
+`gpuq.epc.allen_dynes_tc` turns λ_qν into λ, ω_log and the Allen–Dynes Tc (the modified McMillan
+form of QE's `lambda.x`, without the f₁f₂ strong-coupling corrections), with μ* = 0.125 by default
+(`--mu-star`). The DFT Tc is recomputed from the DFT λ_qν at the same μ*, because epcdata's
+`tc (smearing)` uses μ* = 0.1 (its `omega log` agrees with this ω_log).
+
+`gpuq-epc` writes `lambda_qnu.parquet` (DFT and TB λ_qν of every q and mode),
+`structures.parquet` (per-structure λ, ω_log and Tc), `metrics.json` and `lambda.png` to
+`<checkpoint dir>/epc/`. The metrics compare groups of degenerate modes
 (their individual λ depend on the basis chosen within the degenerate subspace) and per-structure
 totals (dynamically stable structures only). The test split is defined per unique structure by the
 band data, so no structure the model was fitted to is used. In the epcdata columns, the matdyn

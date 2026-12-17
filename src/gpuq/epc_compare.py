@@ -252,16 +252,20 @@ def compare_record(model, rec: dict, smearing_ev: float, k_spacing: float):
     return rows
 
 
-def summarize(df, min_freq_cm: float = 20.0) -> tuple[dict, object, object]:
+def summarize(df, min_freq_cm: float = 20.0, mu_star: float = 0.125) -> tuple[dict, object, object]:
     """
     Agreement of TB with DFT: per q and group of degenerate modes (whose individual lambdas
     depend on the arbitrary basis of the degenerate subspace), and per structure,
-    sum_q w_q sum_nu lambda_{q nu}. Modes below min_freq_cm are left out (QE neglects them, or
-    they are imaginary, where QE's lambda is negative); structures with imaginary modes beyond
+    sum_q w_q sum_nu lambda_{q nu}, with its omega_log and Allen-Dynes Tc (see allen_dynes_tc;
+    the DFT Tc is recomputed from the DFT lambda_{q nu} at the same mu*, as the stored one is
+    at mu* = 0.1). Modes below min_freq_cm are left out (QE neglects them, or they are
+    imaginary, where QE's lambda is negative); structures with imaginary modes beyond
     -min_freq_cm (dynamically unstable) are left out of the per-structure comparison.
     """
     import polars as pl
     from scipy.stats import spearmanr
+
+    from gpuq.epc import allen_dynes_tc
 
     stable = df.group_by("id").agg((pl.col("freq_cm").min() > -min_freq_cm).alias("stable"))
     real = df.filter(pl.col("freq_cm") > min_freq_cm)
@@ -278,6 +282,23 @@ def summarize(df, min_freq_cm: float = 20.0) -> tuple[dict, object, object]:
         .join(stable, on="id")
         .filter(pl.col("stable"))
     )
+    tc_rows = []
+    for id_ in totals["id"].to_list():
+        d = df.filter(pl.col("id") == id_).sort("q_index", "mode")
+        nq = d["q_index"].max() + 1
+        shape = (nq, len(d) // nq)
+        f = d["freq_cm"].to_numpy().reshape(shape)
+        qw = d["q_weight"].to_numpy().reshape(shape)[:, 0]
+        row = {"id": id_}
+        for side in ("dft", "tb"):
+            ad = allen_dynes_tc(
+                d[f"lambda_{side}"].to_numpy().reshape(shape), f, qw, mu_star, min_freq_cm
+            )
+            row[f"omega_log_{side}"] = ad["omega_log"]
+            row[f"tc_{side}"] = ad["tc"]
+        tc_rows.append(row)
+    if tc_rows:
+        totals = totals.join(pl.DataFrame(tc_rows), on="id")
 
     def stats(t):
         if len(t) < 2:
@@ -295,7 +316,26 @@ def summarize(df, min_freq_cm: float = 20.0) -> tuple[dict, object, object]:
             "median_log10_ratio": float(np.median(lr)),
         }
 
-    return {"mode_groups": stats(groups), "structures": stats(totals)}, groups, totals
+    def tc_stats(t):
+        if len(t) < 2:
+            return {"n": len(t)}
+        x, y = t["tc_dft"].to_numpy(), t["tc_tb"].to_numpy()
+        return {
+            "n": len(t),
+            "mu_star": mu_star,
+            "spearman": float(spearmanr(x, y).statistic),
+            "mae_K": float(np.abs(y - x).mean()),
+            "median_abs_error_K": float(np.median(np.abs(y - x))),
+            "mean_dft_K": float(x.mean()),
+            "mean_tb_K": float(y.mean()),
+        }
+
+    metrics = {
+        "mode_groups": stats(groups),
+        "structures": stats(totals),
+        "tc_allen_dynes": tc_stats(totals),
+    }
+    return metrics, groups, totals
 
 
 def plot_comparison(groups, totals, path: str) -> None:
@@ -358,6 +398,13 @@ def main():
         default=0.15,
         help="TB k-mesh spacing for the Fermi-surface sum (1/Angstrom, 2 pi included)",
     )
+    p.add_argument(
+        "--mu-star",
+        type=float,
+        default=0.125,
+        help="Coulomb pseudopotential for the Allen-Dynes Tc of TB and DFT alike (the stored "
+        "DFT Tc uses 0.1, so it is recomputed from the DFT lambdas)",
+    )
     p.add_argument("--float32", action="store_true", help="run the model in float32")
     p.add_argument("--out", default=None, help="default: <checkpoint dir>/epc")
     p.add_argument("--seed", type=int, default=0, help="which calculations --limit picks")
@@ -396,7 +443,7 @@ def main():
             torch.cuda.empty_cache()
     df = pl.DataFrame(rows)
     df.write_parquet(os.path.join(out, "lambda_qnu.parquet"))
-    metrics, groups, totals = summarize(df)
+    metrics, groups, totals = summarize(df, mu_star=a.mu_star)
     metrics.update(
         {
             "split": a.split,
@@ -407,6 +454,7 @@ def main():
     print(json.dumps(metrics, indent=2))
     with open(os.path.join(out, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
+    totals.write_parquet(os.path.join(out, "structures.parquet"))  # lambda, omega_log, Tc
     plot_comparison(groups, totals, os.path.join(out, "lambda.png"))
     print(f"Wrote {out}")
 
