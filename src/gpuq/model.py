@@ -33,9 +33,9 @@ class ModelConfig:
     n_neighbors: int = 24
     neighbor_margin: float = 1.2
     max_cutoff: float = 10.0  # Angstrom; also the range of the radial basis
-    hidden: int = 128
+    hidden: int = 320
     n_rbf: int = 32
-    n_layers: int = 4
+    n_layers: int = 7
     max_z: int = 100
     avg_neighbors: float = 46.0  # typical directed bonds per atom (message normalisation)
     # Per-structure rigid energy shift from mean-pooled atom features. Targets are relative to

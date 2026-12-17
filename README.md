@@ -38,13 +38,15 @@ uv run gpuq-plot-training runs/my-run
   date-time, or a duration such as `+1h`. The learning-rate schedule follows the clock, and
   training stops in time for a final full validation. Use `--epochs N` instead to train for a
   fixed number of epochs.
-- **Option defaults:** the model defaults are smaller (`--hidden 128 --n-layers 4`),
-  `--overlap` defaults to True, `--lr` to 1e-3 and `--warmup` to 1000.
-- **Loss:** `--loss w1` (default) trains on the windowed W1 below; `--loss band` trains on
+- **Option defaults:** a 4.5M-parameter model (`--hidden 320 --n-layers 7`, about gpuq's
+  size) trained with the band loss for 50 epochs under one cosine (`--lr` 5e-4 peak, `--warmup`
+  1000); `--overlap` defaults to True. On an RTX 5090 this takes about 10 h, more on a busy card.
+- **Loss:** `--loss band` (default) trains on
   bands matched by index (see Metric): the weighted mean Huber loss over matched pairs
   (quadratic below `--huber-delta`, default 1 eV), with the same `--fermi-weight` emphasis near
   E_F, and pairs outside the window tapered by exp(-(d/τ)²) at distance d from it
-  (`--band-taper` τ, default 1 eV; 0 ignores them). Either way,
+  (`--band-taper` τ, default 1 eV; 0 ignores them); `--loss w1` trains on the windowed W1
+  below instead. Either way,
   validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
   `log.csv`), and `best.pt` is chosen by the training loss on validation.
 - **Quick test:** add `--limit 50000` to train on a random subset.

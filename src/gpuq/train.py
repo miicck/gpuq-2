@@ -174,7 +174,7 @@ def main():
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
     )
-    p.add_argument("--epochs", type=float, default=10.0)
+    p.add_argument("--epochs", type=float, default=50.0)
     p.add_argument(
         "--until",
         default=None,
@@ -189,7 +189,7 @@ def main():
         help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
     )
     p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
     p.add_argument("--clip", type=float, default=1.0)
@@ -207,7 +207,7 @@ def main():
     p.add_argument(
         "--loss",
         choices=["w1", "band"],
-        default="w1",
+        default="band",
         help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
     )
     p.add_argument(
