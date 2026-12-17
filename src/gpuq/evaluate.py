@@ -13,7 +13,7 @@ from gpuq.train import load_checkpoint, setup_device
 
 
 @torch.no_grad()
-def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
+def per_structure_metrics(model, ds, loss_fn, device, batch_size, workers):
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
     loader = make_loader(
@@ -21,7 +21,7 @@ def per_structure_metrics(model, ds, loss_fn, device, max_cost, workers):
         model.cfg.neighbors,
         model.element_basis,
         shuffle=False,
-        max_cost=max_cost,
+        batch_size=batch_size,
         workers=workers,
     )
     for batch in loader:
@@ -151,12 +151,11 @@ def main():
         help="plot DFT on the band path where a DFT k-point (or a symmetry image) is within "
         "this fractional-coordinate distance of a path point",
     )
-    p.add_argument("--gpu-mem-fraction", type=float, default=0.35)
-    p.add_argument("--max-cost", type=float, default=3e7, help="padded-size budget per batch")
+    p.add_argument("--batch-size", type=int, default=32, help="structures per batch")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
 
-    device = setup_device(a.gpu_mem_fraction)
+    device = setup_device()
     model, ck = load_checkpoint(a.checkpoint, device)
     args = ck["args"]
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
@@ -172,7 +171,7 @@ def main():
     )
     loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f, mae, rmse = per_structure_metrics(
-        model, ds, loss_fn, device, a.max_cost, a.workers
+        model, ds, loss_fn, device, a.batch_size, a.workers
     )
     metrics = {
         "split": a.split,

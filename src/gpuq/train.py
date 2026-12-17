@@ -99,17 +99,13 @@ def _cli_type(default):
     return _parse_bool if isinstance(default, bool) else type(default)
 
 
-def setup_device(mem_fraction: float) -> torch.device:
+def setup_device() -> torch.device:
     """
-    CUDA if available, capped at `mem_fraction` of the GPU so an underestimated batch fails
-    loudly instead of taking memory from other jobs sharing the card. Expandable segments reduce
-    fragmentation from the ever-changing batch shapes. Call before anything touches CUDA.
+    CUDA if available. Expandable segments reduce fragmentation from the ever-changing batch
+    shapes. Call before anything touches CUDA.
     """
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if not torch.cuda.is_available():
-        return torch.device("cpu")
-    torch.cuda.set_per_process_memory_fraction(mem_fraction)
-    return torch.device("cuda")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 # Config fields added after checkpoints already existed, with the values that reproduce how
@@ -167,9 +163,6 @@ def main():
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
     )
     p.add_argument(
-        "--gpu-mem-fraction", type=float, default=0.35, help="hard cap on this process's GPU use"
-    )
-    p.add_argument(
         "--exclude-f-block",
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
@@ -182,13 +175,7 @@ def main():
         "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
         "time, and the final full validation is budgeted to finish by the deadline.",
     )
-    p.add_argument(
-        "--max-cost",
-        type=float,
-        default=3e7,
-        help="padded-size budget per batch (bounds GPU memory; see SizeBucketBatchSampler)",
-    )
-    p.add_argument("--max-batch", type=int, default=64, help="max structures per batch")
+    p.add_argument("--batch-size", type=int, default=32, help="structures per batch")
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
@@ -257,7 +244,7 @@ def main():
     a = p.parse_args()
 
     torch.manual_seed(a.seed)
-    device = setup_device(a.gpu_mem_fraction)
+    device = setup_device()
     os.makedirs(a.out, exist_ok=True)
     # --append: carry the earlier cycles' counters on (offsets added to everything logged)
     step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
@@ -283,8 +270,7 @@ def main():
     loader_args = dict(
         neighbors=cfg.neighbors,
         basis=model.element_basis,
-        max_cost=a.max_cost,
-        max_batch=a.max_batch,
+        batch_size=a.batch_size,
         workers=a.workers,
     )
     train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
