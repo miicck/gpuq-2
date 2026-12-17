@@ -192,7 +192,11 @@ def main():
         json.dump(metrics, f, indent=2)
     np.savez(
         os.path.join(out, "per_structure.npz"),
-        ids=ids, w1=w1, w1_fermi=w1f, band_mae=mae, band_rmse=rmse,
+        ids=ids,
+        w1=w1,
+        w1_fermi=w1f,
+        band_mae=mae,
+        band_rmse=rmse,
     )
 
     # Plot structures spread across the error distribution (best -> worst)

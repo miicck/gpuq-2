@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 from gpuq.data import collate
-from gpuq.model import lowdin_reduce
+from gpuq.model import generalized_eigvalsh, lowdin_reduce
 
 
 def supercell_size(q: np.ndarray, max_n: int = 12, tol: float = 1e-5) -> np.ndarray:
@@ -327,6 +327,28 @@ def self_consistent_fermi_level(model, frac, lattice, z, mesh, sigma: float) -> 
     return smeared_fermi_level(e, n_el, sigma)
 
 
+def mode_coefficients(frac, z, q, freqs_cm, modes, masses=None, min_freq_cm: float = 20.0):
+    """
+    The phonon modes as combinations of parameter_response's displacement patterns.
+
+    frac is wrapped into [0, 1), and the modes' phases moved with the atoms (see epc_lambda for
+    the conventions). Returns (wrapped frac, a (n_modes, 3 n_atoms) complex: the amplitude
+    sqrt(hbar / 2 M_kappa w) e_{kappa alpha} of pattern p = 3 kappa + alpha in mode nu (Angstrom;
+    0 for modes below min_freq_cm), hbar w (n_modes,) (eV), and which modes are kept).
+    """
+    frac = np.asarray(frac, dtype=np.float64)
+    q = np.asarray(q, dtype=np.float64)
+    masses = atomic_masses(z) if masses is None else np.asarray(masses)
+    shift = np.floor(frac)
+    modes = np.asarray(modes) * np.exp(-2j * np.pi * (shift @ q))[None, :, None]
+    w = np.asarray(freqs_cm, dtype=np.float64) * CM1_EV  # hbar w, eV
+    ok = w > min_freq_cm * CM1_EV
+    amp = np.zeros(len(w))
+    amp[ok] = np.sqrt(HBAR2_AMU_A2 / (2 * w[ok]))  # sqrt(hbar^2 / 2 hbar w), sqrt(eV) Angstrom
+    a = (modes / np.sqrt(masses)[None, :, None]).reshape(len(w), -1) * amp[:, None]
+    return frac - shift, a, w, ok
+
+
 @torch.no_grad()
 def epc_lambda(
     model,
@@ -370,12 +392,7 @@ def epc_lambda(
     Returns "lambda" (n_modes,), "gamma" (n_modes,) (the linewidth, eV), "dos" (N_F, states per
     eV per spin per cell), "e_fermi" (eV).
     """
-    frac = np.asarray(frac, dtype=np.float64)
-    q = np.asarray(q, dtype=np.float64)
-    masses = atomic_masses(z) if masses is None else np.asarray(masses)
-    shift = np.floor(frac)
-    modes = np.asarray(modes) * np.exp(-2j * np.pi * (shift @ q))[None, :, None]
-    frac = frac - shift
+    frac, a, w, ok = mode_coefficients(frac, z, q, freqs_cm, modes, masses, min_freq_cm)
     if e_fermi is None:
         e_fermi = self_consistent_fermi_level(model, frac, lattice, z, mesh, sigma)
 
@@ -385,12 +402,6 @@ def epc_lambda(
     tb = model.tb_parameters(batch)
     resp = parameter_response(model, frac, lattice, z, q)
 
-    w = np.asarray(freqs_cm, dtype=np.float64) * CM1_EV  # hbar w, eV
-    ok = w > min_freq_cm * CM1_EV
-    amp = np.zeros(len(w))
-    amp[ok] = np.sqrt(HBAR2_AMU_A2 / (2 * w[ok]))  # sqrt(hbar^2 / 2 hbar w), sqrt(eV) Angstrom
-    # coefficient of pattern p = 3 kappa + alpha in mode nu
-    a = (modes / np.sqrt(masses)[None, :, None]).reshape(len(w), -1) * amp[:, None]
     a = torch.as_tensor(a, dtype=cdt, device=dev)
 
     k_all = torch.as_tensor(monkhorst_pack(mesh), dtype=dt, device=dev)
@@ -411,6 +422,187 @@ def epc_lambda(
     gamma = np.zeros(len(w))
     gamma[ok] = 2 * np.pi * w[ok] * acc[ok]
     return {"lambda": lam, "gamma": gamma, "dos": dos, "e_fermi": float(e_fermi)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Differentiable lambda, for training
+# ---------------------------------------------------------------------------------------------
+
+
+class _SmearedProjector(torch.autograd.Function):
+    """P = sum_n delta(e_n) |n><n| of Hermitian H (..., N, N): see smeared_projector."""
+
+    @staticmethod
+    def forward(ctx, H, sigma: float):
+        e, C = torch.linalg.eigh(H)
+        f = gaussian(e, sigma)
+        ctx.save_for_backward(e, C, f)
+        ctx.sigma = sigma
+        return (C * f.unsqueeze(-2).to(C.dtype)) @ C.conj().transpose(-1, -2)
+
+    @staticmethod
+    def backward(ctx, G):
+        e, C, f = ctx.saved_tensors
+        sigma = ctx.sigma
+        de = e.unsqueeze(-1) - e.unsqueeze(-2)
+        close = de.abs() < 1e-3 * sigma
+        mid = 0.5 * (e.unsqueeze(-1) + e.unsqueeze(-2))
+        slope = -2 * mid / sigma**2 * gaussian(mid, sigma)  # delta' at the midpoint
+        diff = (f.unsqueeze(-1) - f.unsqueeze(-2)) / torch.where(close, 1.0, de)
+        gamma = torch.where(close, slope, diff).to(C.dtype)
+        Ch = C.conj().transpose(-1, -2)
+        return C @ ((Ch @ G @ C) * gamma) @ Ch, None
+
+
+def smeared_projector(H: torch.Tensor, sigma: float) -> torch.Tensor:
+    """
+    The projector onto the states at zero energy, P = sum_n delta(e_n) |n><n|, of Hermitian H
+    (..., N, N), with Gaussian deltas of width sigma. P is a smooth function of H, and its
+    gradient takes divided differences of delta between bands (Daleckii-Krein), so unlike
+    eigenvector gradients it stays finite at degeneracies.
+    """
+    return _SmearedProjector.apply(H, sigma)
+
+
+def project_modes(resp: dict, a: torch.Tensor) -> dict:
+    """The parameter response to modes: patterns p combined with the coefficients a (V, P)."""
+    out = dict(resp)
+    for key in ("onsite", "blocks", "overlap_blocks"):
+        if key in resp:
+            out[key] = torch.einsum("vp,p...->v...", a.to(resp[key].dtype), resp[key])
+    return out
+
+
+def fermi_surface_sum(model, batch, tb, resp, k, q, e_fermi, sigma: float) -> torch.Tensor:
+    """
+    T_v(k) = sum_mn |g^v_mn(k, q)|^2 delta(e_{m k+q} - E_F) delta(e_{n k} - E_F) (V, K) for the
+    V perturbations of resp (e.g. project_modes), with g as in `coupling`. Differentiable with
+    respect to the model, resp and e_fermi (a scalar tensor or float), as Tr[A P_k A^H P_{k+q}]
+    with smeared_projector's P in the Loewdin basis (H' = L^-1 H L^-H), where
+
+        A = L_{k+q}^-1 dH L_k^-H - (H'_{k+q} D + D H'_k) / 2,   D = L_{k+q}^-1 dS L_k^-H,
+
+    whose elements between eigenvectors are g's: eps dS's mean energy is applied by H'.
+    """
+    layout = model.layout(batch)
+    kq = k + torch.as_tensor(q, dtype=k.dtype, device=k.device)
+    overlap = "overlap_blocks" in tb
+
+    def reduced(kf):
+        H = model.hamiltonian(batch, tb, kf.unsqueeze(0), layout)[0]
+        if not overlap:
+            return H, None
+        S = model.overlap(batch, tb, kf.unsqueeze(0), layout)[0]
+        Hp, L, _ = lowdin_reduce(H, S, model.cfg.overlap_floor)
+        return Hp, L
+
+    H_k, L_k = reduced(k)
+    H_kq, L_kq = reduced(kq)
+    A = perturbation_matrices(model, batch, resp, k, "blocks")  # (V, K, N, N)
+    if overlap:
+
+        def sandwich(M):  # L_kq^-1 M L_k^-H
+            Y = torch.linalg.solve_triangular(L_kq, M, upper=False)
+            Z = torch.linalg.solve_triangular(L_k, Y.conj().transpose(-1, -2), upper=False)
+            return Z.conj().transpose(-1, -2)
+
+        D = sandwich(perturbation_matrices(model, batch, resp, k, "overlap_blocks"))
+        A = sandwich(A) - 0.5 * (H_kq @ D + D @ H_k)
+    eye = torch.eye(H_k.shape[-1], dtype=H_k.dtype, device=H_k.device)
+    P_k = smeared_projector(H_k - e_fermi * eye, sigma)
+    P_kq = smeared_projector(H_kq - e_fermi * eye, sigma)
+    return ((P_kq @ A) * (A @ P_k).conj()).sum((-2, -1)).real
+
+
+def mesh_bands(model, batch, tb, k: torch.Tensor) -> torch.Tensor:
+    """Bands (K, N) at k (K, 3) of the single-structure batch, differentiable."""
+    kf = k.unsqueeze(0)
+    layout = model.layout(batch)
+    H = model.hamiltonian(batch, tb, kf, layout)[0]
+    if "overlap_blocks" not in tb:
+        return torch.linalg.eigvalsh(H)
+    S = model.overlap(batch, tb, kf, layout)[0]
+    return generalized_eigvalsh(H, S, model.cfg.overlap_floor)[0]
+
+
+def differentiable_fermi_level(e: torch.Tensor, n_electrons: float, sigma: float):
+    """
+    smeared_fermi_level of the bands e (K, N) as a tensor whose gradient is the implicit one:
+    holding the electron count fixed, dE_F = sum delta(e - E_F) de / sum delta(e - E_F).
+    """
+    ef = smeared_fermi_level(e.detach().cpu(), n_electrons, sigma)
+    d = gaussian(e.detach() - ef, sigma)
+    return ef + (d * (e - e.detach())).sum() / d.sum().clamp(min=1e-30)
+
+
+def lambda_item(
+    frac, lattice, z, q, freqs_cm, modes, mesh, sigma, n_electrons, neighbors, masses=None
+) -> dict:
+    """
+    lambda_estimate's input for one q (as epc_lambda's arguments; only modes above 20 cm^-1
+    are kept, "kept" says which). Needs no model, so a data-loader worker can build it.
+    """
+    frac, a, w, ok = mode_coefficients(frac, z, q, freqs_cm, modes, masses)
+    return {
+        "batch": collate([_sample(frac, lattice, z)], neighbors),
+        "sc": supercell(frac, lattice, z, q, neighbors),
+        "q": np.asarray(q, dtype=np.float64),
+        "a": a[ok],
+        "w": w[ok],
+        "kept": ok,
+        "mesh": tuple(int(m) for m in mesh),
+        "sigma": float(sigma),
+        "n_electrons": n_electrons,
+    }
+
+
+def lambda_estimate(
+    model,
+    item: dict,
+    n_k: int | None = None,
+    generator: torch.Generator | None = None,
+    chunk: int = 64,
+) -> dict:
+    """
+    lambda_{q nu} of one q of a structure (see epc_lambda), differentiable with respect to the
+    model, including through its self-consistent Fermi level and DOS.
+
+    item: see lambda_item; V is the number of modes it kept.
+
+    E_F and N_F come from the whole mesh. The Fermi-surface sum is over the whole mesh with
+    n_k=None, or else is an unbiased estimate from n_k mesh points drawn with probability
+    proportional to their DOS at E_F (plus a tenth of the mean, so every point can be drawn),
+    each weighted by 1 / (its probability x n_k).
+
+    Returns "lambda" (V,), "dos" and "e_fermi" (tensors).
+    """
+    batch = to_model(model, item["batch"])
+    dt, dev = batch["edge_vec"].dtype, batch["edge_vec"].device
+    cdt = torch.complex128 if dt == torch.float64 else torch.complex64
+    sigma = float(item["sigma"])
+    tb = model.tb_parameters(batch)
+    k_all = torch.as_tensor(monkhorst_pack(item["mesh"]), dtype=dt, device=dev)
+    e = torch.cat([mesh_bands(model, batch, tb, k) for k in k_all.split(4 * chunk)])
+    ef = differentiable_fermi_level(e, float(item["n_electrons"]), sigma)
+    d = gaussian(e - ef, sigma)
+    dos = d.sum(-1).mean()
+
+    resp = response(model, item["sc"], item["q"])
+    resp = project_modes(resp, torch.as_tensor(item["a"], dtype=cdt, device=dev))
+    if n_k is None:
+        k, wk = k_all, torch.full((len(k_all),), 1.0 / len(k_all), dtype=dt, device=dev)
+    else:
+        p = d.detach().sum(-1)
+        p = p + 0.1 * p.mean() + 1e-12
+        p = p / p.sum()
+        idx = torch.multinomial(p.cpu(), n_k, replacement=True, generator=generator).to(dev)
+        k, wk = k_all[idx], 1.0 / (p[idx] * n_k * len(k_all))
+    acc = sum(
+        (fermi_surface_sum(model, batch, tb, resp, kc, item["q"], ef, sigma) * wc).sum(-1)
+        for kc, wc in zip(k.split(chunk), wk.split(chunk))
+    )
+    w = torch.as_tensor(item["w"], dtype=dt, device=dev)
+    return {"lambda": 2.0 * acc / (dos * w), "dos": dos, "e_fermi": ef}
 
 
 def allen_dynes_tc(
