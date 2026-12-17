@@ -23,6 +23,7 @@ import numpy as np
 import torch
 
 from gpuq.data import collate
+from gpuq.model import lowdin_reduce
 
 
 def supercell_size(q: np.ndarray, max_n: int = 12, tol: float = 1e-5) -> np.ndarray:
@@ -52,17 +53,9 @@ def _sample(frac, lattice, z) -> dict:
     }
 
 
-def structure_batch(model, frac, lattice, z, dtype=None, device=None) -> dict:
+def structure_batch(model, frac, lattice, z, dtype=None) -> dict:
     """A single-structure batch (no k-points of interest) in the model's dtype and device."""
-    p = next(model.parameters())
-    dtype, device = dtype or p.dtype, device or p.device
-    b = collate([_sample(frac, lattice, z)], model.cfg.neighbors)
-    return {
-        k: (v.to(device, dtype) if v.is_floating_point() else v.to(device))
-        if torch.is_tensor(v)
-        else v
-        for k, v in b.items()
-    }
+    return to_model(model, collate([_sample(frac, lattice, z)], model.cfg.neighbors), dtype)
 
 
 def build_supercell(frac, lattice, z, ncell):
@@ -79,6 +72,34 @@ def build_supercell(frac, lattice, z, ncell):
     return frac_sc, lattice * ncell[:, None], np.tile(z, len(cells)), cell
 
 
+def supercell(frac, lattice, z, q, neighbors) -> dict:
+    """
+    The q-commensurate supercell of parameter_response, as a numpy-collated batch (it needs no
+    model, so a data-loader worker can build it). frac is wrapped into [0, 1) first.
+    """
+    frac = np.asarray(frac, dtype=np.float64) % 1.0
+    ncell = supercell_size(q)
+    frac_sc, lat_sc, z_sc, cell = build_supercell(frac, lattice, z, ncell)
+    return {
+        "batch": collate([_sample(frac_sc, lat_sc, z_sc)], neighbors),
+        "cell": cell,
+        "ncell": ncell,
+        "n_atoms": len(z),
+    }
+
+
+def to_model(model, batch: dict, dtype=None) -> dict:
+    """A collated batch on the model's device, floats in its dtype (or `dtype`)."""
+    p = next(model.parameters())
+    dtype = dtype or p.dtype
+    return {
+        k: (v.to(p.device, dtype) if v.is_floating_point() else v.to(p.device))
+        if torch.is_tensor(v)
+        else v
+        for k, v in batch.items()
+    }
+
+
 @torch.no_grad()
 def parameter_response(model, frac, lattice, z, q) -> dict:
     """
@@ -92,14 +113,17 @@ def parameter_response(model, frac, lattice, z, q) -> dict:
       "onsite" (P, n_atoms, n_orb): d e_{i,a};
       "blocks", "overlap_blocks" (P, E, n_orb, n_orb): dB, dS of the E bonds leaving the home
           cell, whose atoms are "i", "j" (E,) and cell offset "n" (E, 3) (float);
-    in the per-atom (padded) orbital layout.
+    in the per-atom (padded) orbital layout. Differentiable (with respect to the model) as
+    response(model, supercell(...), q).
     """
-    frac = np.asarray(frac, dtype=np.float64) % 1.0
-    z = np.asarray(z)
-    nat = len(z)
-    ncell = supercell_size(q)
-    frac_sc, lat_sc, z_sc, cell = build_supercell(frac, lattice, z, ncell)
-    b = structure_batch(model, frac_sc, lat_sc, z_sc)
+    return response(model, supercell(frac, lattice, z, q, model.cfg.neighbors), q)
+
+
+def response(model, sc: dict, q) -> dict:
+    """parameter_response on a prebuilt `supercell`, differentiable with respect to the model."""
+    nat, ncell, cell = sc["n_atoms"], sc["ncell"], sc["cell"]
+    b = to_model(model, sc["batch"])
+    n_sc = len(b["z"])
     dev, dt = b["edge_vec"].device, b["edge_vec"].dtype
     b["edge_canonical"] = torch.ones_like(b["edge_canonical"])  # blocks of every directed bond
     home = (b["edge_i"] < nat).nonzero().squeeze(-1)  # bonds leaving cell 0 (its atoms come first)
@@ -115,16 +139,20 @@ def parameter_response(model, frac, lattice, z, q) -> dict:
         return tuple(out)
 
     theta = 2 * math.pi * torch.as_tensor(cell @ np.asarray(q, dtype=np.float64), device=dev)
-    kappa = torch.arange(len(z_sc), device=dev) % nat
-    u0 = torch.zeros(len(z_sc), 3, dtype=dt, device=dev)
+    kappa = torch.arange(n_sc, device=dev) % nat
+    u0 = torch.zeros(n_sc, 3, dtype=dt, device=dev)
+    waves = [torch.cos(theta), torch.sin(theta)]
+    real = bool((waves[1].abs() < 1e-12).all())  # e.g. q = 0 or 1/2: no imaginary part
     resp = []
     for p in range(3 * nat):
         parts = []
-        for wave in (torch.cos(theta), torch.sin(theta)):
+        for wave in waves[:1] if real else waves:
             t = torch.zeros_like(u0)
             sel = kappa == p // 3
             t[sel, p % 3] = wave[sel].to(dt)
             parts.append(torch.func.jvp(params, (u0,), (t,))[1])
+        if real:
+            parts.append([torch.zeros_like(x) for x in parts[0]])
         resp.append([torch.complex(re, im) for re, im in zip(*parts)])
     resp = [torch.stack(r) for r in zip(*resp)]
 
@@ -145,7 +173,6 @@ def parameter_response(model, frac, lattice, z, q) -> dict:
     return out
 
 
-@torch.no_grad()
 def perturbation_matrices(
     model, batch: dict, resp: dict, kfrac: torch.Tensor, key: str = "blocks"
 ) -> torch.Tensor:
@@ -190,14 +217,8 @@ def generalized_eigh(H: torch.Tensor, S: torch.Tensor | None, floor: float = 0.1
     """
     if S is None:
         return torch.linalg.eigh(H)
-    lam_min = torch.linalg.eigvalsh(S)[..., 0]
-    shift = (floor - lam_min).clamp(min=0)
-    eye = torch.eye(S.shape[-1], dtype=S.dtype, device=S.device)
-    S = S + shift[..., None, None] * eye
-    L = torch.linalg.cholesky(S)
-    Y = torch.linalg.solve_triangular(L, H, upper=False)
-    Hp = torch.linalg.solve_triangular(L, Y.conj().transpose(-1, -2), upper=False)
-    e, y = torch.linalg.eigh(0.5 * (Hp + Hp.conj().transpose(-1, -2)))
+    Hp, L, _ = lowdin_reduce(H, S, floor)
+    e, y = torch.linalg.eigh(Hp)
     c = torch.linalg.solve_triangular(L.conj().transpose(-1, -2), y, upper=True)  # L^-H y
     return e, c
 

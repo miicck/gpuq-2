@@ -54,20 +54,16 @@ class ModelConfig:
         return NeighborConfig(self.n_neighbors, self.neighbor_margin, self.max_cutoff)
 
 
-def generalized_eigvalsh(
+def lowdin_reduce(
     H: torch.Tensor, S: torch.Tensor, floor: float = 0.1
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Eigenvalues of H c = e S c for batches of Hermitian H and overlap S (..., N, N).
+    H c = e S c as a standard problem: H' = L^-1 H L^-H with the Cholesky factor S = L L^H
+    (eigenvectors c = L^-H y of H' y = e y). Any S whose smallest eigenvalue is below `floor` is
+    first shifted by a (detached) multiple of the identity up to it, so the factorisation cannot
+    fail.
 
-    Reduces to a standard problem with the Cholesky factor S = L L^H: H' = L^-1 H L^-H, whose
-    gradient is stable (unlike a full eigendecomposition of S, whose eigenvector derivatives blow
-    up at the degeneracies symmetric crystals are full of). Any S whose smallest eigenvalue is
-    below `floor` is shifted by a (detached) multiple of the identity up to it, so the
-    factorisation cannot fail; train with a penalty on the returned smallest eigenvalues to keep
-    that from being needed.
-
-    Returns (eigenvalues (..., N), smallest eigenvalue of each S (...)).
+    Returns (H' (..., N, N), L (..., N, N), smallest eigenvalue of each S (...)).
     """
     lam_min = torch.linalg.eigvalsh(S)[..., 0]
     shift = (floor - lam_min).clamp(min=0).detach()
@@ -75,7 +71,24 @@ def generalized_eigvalsh(
     L = torch.linalg.cholesky(S + shift[..., None, None] * eye)
     Y = torch.linalg.solve_triangular(L, H, upper=False)  # L^-1 H
     Hp = torch.linalg.solve_triangular(L, Y.conj().transpose(-1, -2), upper=False)  # L^-1 H L^-H
-    Hp = 0.5 * (Hp + Hp.conj().transpose(-1, -2))
+    return 0.5 * (Hp + Hp.conj().transpose(-1, -2)), L, lam_min
+
+
+def generalized_eigvalsh(
+    H: torch.Tensor, S: torch.Tensor, floor: float = 0.1
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Eigenvalues of H c = e S c for batches of Hermitian H and overlap S (..., N, N).
+
+    Reduces to a standard problem with the Cholesky factor of S (see lowdin_reduce), whose
+    gradient is stable (unlike a full eigendecomposition of S, whose eigenvector derivatives blow
+    up at the degeneracies symmetric crystals are full of). S is shifted up to `floor` where
+    needed; train with a penalty on the returned smallest eigenvalues to keep that from being
+    needed.
+
+    Returns (eigenvalues (..., N), smallest eigenvalue of each S (...)).
+    """
+    Hp, _, lam_min = lowdin_reduce(H, S, floor)
     return torch.linalg.eigvalsh(Hp), lam_min
 
 
