@@ -62,6 +62,12 @@ def test_epc_record_rejects_ragged_lambdas():
     assert epc_record(row) is None
 
 
+def test_epc_record_rejects_missing_smearings():
+    row = synthetic_row()[0]
+    row["smearing (smearing)"] = None
+    assert epc_record(row) is None
+
+
 def test_epc_record_drops_unmatched_q():
     row = synthetic_row()[0]
     mq = np.array(row["matdyn q points"])

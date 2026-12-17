@@ -64,6 +64,7 @@ def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
     nat = len(z)
     if (
         lam.ndim != 3
+        or smear.ndim != 1
         or lam.shape[0] != len(q_cart)
         or lam.shape[1] != len(smear)
         or lam.shape[2] != 3 * nat
