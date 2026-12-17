@@ -63,24 +63,19 @@ def test_process_row_converts_units_and_keeps_every_band():
     assert process_row(row, e_hi=4.0)["n_electrons"] == -1
 
 
-def test_size_bucket_sampler_covers_everything_once_under_the_cost_cap():
+def test_size_bucket_sampler_covers_everything_once_in_fixed_size_batches():
     from gpuq.data import SizeBucketBatchSampler
 
     rng = np.random.default_rng(0)
     n_orb = rng.integers(1, 300, size=2000)
     n_k = rng.integers(1, 300, size=2000)
-    n_pairs = n_orb * rng.uniform(100, 2000, size=2000)  # dense cells have many more bonds
-    s = SizeBucketBatchSampler(n_orb, n_k, n_pairs, max_cost=1e8, max_batch=32)
-    for _ in range(2):  # two epochs, differently shuffled
-        batches = list(s)
-        flat = np.concatenate(batches)
-        assert sorted(flat) == list(range(2000))
-        for b in batches:
-            assert len(b) <= 32
-            if len(b) > 1:
-                cost = s.cost(len(b), n_k[b].max(), n_orb[b].max(), n_pairs[b].sum())
-                assert cost <= 1e8
-    assert abs(len(batches) - len(s)) <= 0.05 * len(s)
+    s = SizeBucketBatchSampler(n_orb, n_k, batch_size=32)
+    epochs = [list(s) for _ in range(2)]
+    assert epochs[0] != epochs[1]  # differently shuffled
+    for batches in epochs:
+        assert sorted(np.concatenate(batches)) == list(range(2000))
+        assert len(batches) == len(s)
+        assert sum(len(b) != 32 for b in batches) == 1  # only the last pool's remainder
 
 
 def test_band_dataset_can_exclude_elements(tmp_path):
@@ -144,14 +139,6 @@ def test_band_dataset_subsamples_large_k_meshes(tmp_path):
 
     fixed = BandDataset(str(path), max_k=8, resample_k=False)
     assert np.array_equal(fixed[0]["kfrac"], fixed[0]["kfrac"])
-    # one atom in a 2 A cube (density 1/8 per A^3): bonds are the smaller of the k-based
-    # estimate and what fits within max_cutoff, halved for canonical bonds
-    from gpuq.data import NeighborConfig
-
-    assert np.isclose(ds.edge_estimate(NeighborConfig(10, 1.0, 100.0))[0], 1.4 * 10 / 2)
-    assert np.isclose(
-        ds.edge_estimate(NeighborConfig(10, 1.0, 1.0))[0], (1 / 8) * 4 / 3 * np.pi / 2
-    )
     # matrix size in the per-element basis
     from gpuq.orbitals import ElementBasis
 
