@@ -20,17 +20,17 @@ from scipy.optimize import nnls
 #   structures, atoms, bonds: network inputs and activations
 #   bloch: K * sum(orbital pairs over bonds), the per-bond Bloch terms
 #   assembly: S * K * N^2, the assembled matrices
-#   eigh_n2, eigh_n3: sum(real k-points) * N^2 and * N^3, the flat batch of eigenproblems
 #   bands: S * K * B, the DFT bands and losses on them
-FEATURES = (
-    "structures",
-    "atoms",
-    "bonds",
-    "bloch",
-    "assembly",
-    "eigh_n2",
-    "eigh_n3",
-    "bands",
+#   eigh_*: the flat batch of eigenproblems, sum(real k-points) * N, * N^2 and * N^3, with a
+#     separate copy of the three for each band of N between EIGH_EDGES. Eigensolvers switch
+#     algorithm with matrix size (measured: cuSOLVER's workspace per matrix changes law at
+#     N = 32, and one set of terms for all N is off by up to 40%), usually at a power of two, so
+#     each power-of-two band gets coefficients of its own (and only a band edge at the switch
+#     works: bands between other edges were still off by 25%).
+EIGH_EDGES = (16, 32, 64, 128)
+_EIGH_BANDS = [f"le{e}" for e in EIGH_EDGES] + [f"gt{EIGH_EDGES[-1]}"]
+FEATURES = ("structures", "atoms", "bonds", "bloch", "assembly", "bands") + tuple(
+    f"eigh_n{p}_{band}" for band in _EIGH_BANDS for p in (1, 2, 3)
 )
 
 
@@ -74,9 +74,11 @@ class _Running:
             bonds += sz.n_bonds[extra]
             pairs += sz.n_pairs[extra]
             real_k += sz.n_k[extra]
-        return np.array(
-            [S, atoms, bonds, k * pairs, S * k * n * n, real_k * n * n, real_k * n**3, S * k * b]
-        )
+        f = np.zeros(len(FEATURES))
+        f[:6] = S, atoms, bonds, k * pairs, S * k * n * n, S * k * b
+        band = int(np.searchsorted(EIGH_EDGES, n))  # n <= EIGH_EDGES[band]
+        f[6 + 3 * band : 9 + 3 * band] = real_k * n, real_k * n * n, real_k * n**3
+        return f
 
     def add(self, i: int):
         sz = self.sz

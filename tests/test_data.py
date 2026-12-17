@@ -105,10 +105,15 @@ def test_batch_features_use_sums_and_padded_maxima():
         "bonds": 13,
         "bloch": 10 * 250,
         "assembly": 2 * 10 * 81,
-        "eigh_n2": 13 * 81,
-        "eigh_n3": 13 * 729,
         "bands": 2 * 10 * 20,
+        **{f: 0 for f in FEATURES if f.startswith("eigh")},
+        "eigh_n1_le16": 13 * 9,  # N = 9 is in the first band
+        "eigh_n2_le16": 13 * 81,
+        "eigh_n3_le16": 13 * 729,
     }
+    sz.n_orb[1] = 32
+    f = dict(zip(FEATURES, batch_features(sz, [0, 1])))
+    assert f["eigh_n2_le32"] == 13 * 32**2 and f["eigh_n2_le16"] == f["eigh_n2_le64"] == 0
 
 
 def test_sampler_follows_predictor_changes_from_the_next_batch():
@@ -246,7 +251,8 @@ def test_memory_predictor_learns_a_linear_peak_model():
     rng = np.random.default_rng(1)
     w = np.zeros(len(FEATURES))
     w[FEATURES.index("assembly")] = 16.0
-    w[FEATURES.index("eigh_n2")] = 150.0
+    w[FEATURES.index("eigh_n2_le32")] = 150.0
+    w[FEATURES.index("eigh_n1_le64")] = 2e4
     w[FEATURES.index("atoms")] = 5e4
     batches = [rng.choice(len(sz), size=rng.integers(1, 40), replace=False) for _ in range(300)]
     p = MemoryPredictor(limit=1e10)
