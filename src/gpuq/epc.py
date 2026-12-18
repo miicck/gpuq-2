@@ -16,6 +16,7 @@ adaptive bonding range of each bond (NeighborConfig) is held fixed: it depends o
 distances through a sort, and has no derivative in a degenerate neighbour shell.
 """
 
+import contextlib
 import itertools
 import math
 
@@ -604,9 +605,8 @@ def lambda_estimate(
     sigma = float(item["sigma"])
     tb = model.tb_parameters(batch)
     k_all = torch.as_tensor(monkhorst_pack(item["mesh"]), dtype=dt, device=dev)
-    e = torch.cat([mesh_bands(model, batch, tb, k) for k in k_all.split(4 * chunk)])
-    if detach_fs:
-        e = e.detach()
+    with torch.no_grad() if detach_fs else contextlib.nullcontext():  # no graph to keep
+        e = torch.cat([mesh_bands(model, batch, tb, k) for k in k_all.split(4 * chunk)])
     ef = differentiable_fermi_level(e, float(item["n_electrons"]), sigma)
     d = gaussian(e - ef, sigma)
     dos = d.sum(-1).mean()
