@@ -25,5 +25,21 @@ def main():
     prepare_dataset(a.out, e_hi=a.e_hi, max_atoms=a.max_atoms, limit=a.limit)
 
 
+def main_epc():
+    """gpuq-prepare-epc: the DFT phonons and lambda_qnu of epcdata, for training on the EPC."""
+    p = argparse.ArgumentParser(description=main_epc.__doc__)
+    p.add_argument("--out", default="data/epc.parquet")
+    p.add_argument("--bands", default="data/bands.parquet", help="band data (for its split)")
+    p.add_argument("--max-atoms", type=int, default=16)
+    a = p.parse_args()
+
+    import os
+
+    from gpuq.epc_data import prepare_epc
+
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    prepare_epc(a.out, a.bands, a.max_atoms)
+
+
 if __name__ == "__main__":
     main()

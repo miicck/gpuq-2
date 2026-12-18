@@ -34,6 +34,9 @@ def synthetic_row(seed=0):
             "lambda.x q weights": [0.25, 0.75, 0.25, 0.75],
             "smearing (smearing)": (0.005 * np.arange(1, 11)).tolist(),
             "lambda (smearing)": None,
+            "k grid x": 2,
+            "k grid y": 2,
+            "k grid z": 3,
         },
         q_frac,
         disp,
@@ -54,6 +57,8 @@ def test_epc_record_matches_modes_and_weights_by_q():
         np.testing.assert_allclose(rec["modes"][iq], e)
     # lambda.x order [0, 3, 1, 2] with weights [.25, .75, .25, .75] -> q order
     np.testing.assert_allclose(rec["weights"], np.array([0.25, 0.25, 0.75, 0.75]) / 2.0)
+    assert rec["k_grid"] == (2, 2, 3)
+    assert epc_record({**row, "k grid z": None})["k_grid"] is None
 
 
 def test_epc_record_rejects_ragged_lambdas():

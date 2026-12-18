@@ -14,6 +14,7 @@ METRICS = {
     "band_mae": "band-matched MAE (eV)",
     "band_rmse": "band-matched RMSE (eV)",
     "loss": "training loss",
+    "epc_loss": "EPC loss (log lambda)",
     "lr": "learning rate",
     "sps": "throughput (structures/s)",
 }
@@ -86,7 +87,9 @@ class BatchLogReader:
 
     def curve(self, training: bool, metric: str) -> tuple[np.ndarray, np.ndarray]:
         d = self.data[training]
-        return np.asarray(d["x"], dtype=float), np.asarray(d[metric], dtype=float)
+        x, y = np.asarray(d["x"], dtype=float), np.asarray(d[metric], dtype=float)
+        ok = ~np.isnan(y)  # e.g. steps without an EPC term
+        return x[ok], y[ok]
 
 
 def rolling(y: np.ndarray, n: int, statistic: str = "mean") -> np.ndarray:

@@ -140,6 +140,78 @@ band data, so no structure the model was fitted to is used. In the epcdata colum
 eigenvectors are displacement patterns and its q-points are in a different order from the
 lambdas'; `epc_record` matches them by q.
 
+### Training on λ_qν
+
+`gpuq-train --epc-weight W` fits λ_qν alongside the bands. Build the targets first (about 5 min):
+
+```bash
+uv run gpuq-prepare-epc                  # writes data/epc.parquet (DFT phonons and λ_qν)
+uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
+```
+
+Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
+batch's. `--epc-ramp f` ramps W linearly up from 0 over the first fraction f of training (gpuq
+ramps over its first 1M structures). The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
+`--epc-smearing` (default 0.272 eV). The k mesh is each calculation's DFT grid (`--epc-mesh dft`, the
+default): the la2F grid its λ_qν are summed over, so the TB sum has the same discretisation as its
+target. `--epc-mesh spacing` uses one with at most `--epc-k-spacing` (default 0.2 Å⁻¹) between
+points instead, as `gpuq-epc` does for inference. The loss is on r = log(`--epc-floor` + λ) − log(floor +
+λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
+the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
+Each r costs a Huber loss, quadratic up to `--epc-robust-scale` (default 1) and linear beyond.
+Options and defaults taken from gpuq:
+
+- `--epc-robust cauchy`: s²/2 · log(1 + (r/s)²) instead, with s = `--epc-robust-scale` (gpuq
+  uses 0.5), whose gradient falls off for the worst-fit items. Off by default: in a 5-epoch run
+  with it (and the Fermi surface held fixed, and the summed-λ term), the TB λs came out higher
+  (mean 0.87 against DFT's 0.75 and 0.80 without), and λ and Tc were no better;
+- `--epc-total-weight w` (default 0) adds w × the loss of the summed λ of the term's groups, which
+  is the q-point's total λ only with `--epc-groups 0`;
+- by default, groups of degenerate modes with a DFT λ below 0 or above `--epc-max-dft-lambda` (default 10)
+  are left out: 695 of the 5.1M modes above 20 cm⁻¹ at 0.02 Ry exceed 10
+  (up to 940, two thirds of them at Γ), which is double-delta noise;
+- by default, TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
+  `--epc-unphysical-weight` (default 0.3) times their excess, whatever the target.
+
+To keep each step cheap:
+
+- only `--epc-groups` random groups of modes (default 2; 0 for all) are computed, so the forward-mode
+  passes for ∂H/∂u go along those modes only, vectorised and checkpointed;
+- the Fermi-surface sum is over the whole mesh if it has at most `--epc-max-k` points (default
+  32), else over that many drawn by their DOS at E_F and reweighted, so the estimate is unbiased
+  (λ is; log λ is then biased low; `--epc-max-k 0` always sums the whole mesh, as gpuq does);
+- E_F and N_F come from the whole mesh;
+- q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
+
+Items are drawn with probability proportional to their q's Brillouin-zone weight (from lambda.x,
+stored by `gpuq-prepare-epc`; uniform over a calculation's q for the 1% without), so each
+calculation is drawn equally often and its q as they count towards its λ, as in gpuq.
+`--no-epc-q-weighted` draws (calculation, q) items uniformly, which over-represents high-symmetry
+q and calculations with many q.
+
+This costs about 0.26 s per term on an RTX 5090 (3 GiB peak; about the same with
+`--epc-detach-fs`), against about 0.08 s for a band step of 32 structures, on DFT grids and spacing
+meshes alike. Validation over 50 items takes about 26 s on DFT grids (20 s by spacing). Before
+the gpuq changes above, a term's gradient norm is typically 2–50, well above the band loss's and `--clip`
+(1), so with W = 1 a step with an EPC term is mostly that term's. In a 10-minute fine-tune of a
+band-trained model with a term every step, the band loss held and val_epc_loss did not yet
+improve. Fitting a few items alone does work (their losses fall 2–100x in 60 steps). W and
+`--epc-every` are not tuned yet.
+
+With `--epc-detach-fs` the loss trains λ only through ∂H/∂u: the Fermi surface (the bands, E_F
+and N_F) is held fixed and left to the band loss, as gpuq does, since gradients through
+δ(ε − E_F) can be large and noisy. By default the whole λ is differentiated, as in `runs/epc-50ep`:
+through
+∂H/∂u (reverse-mode through the forward-mode passes), the eigenvectors, the DOS, and the
+self-consistent E_F (by its implicit derivative at a fixed electron count). The sum Σ_mn |g_mn|² δ(ε_m) δ(ε_n) is computed as Tr[A P_k A† P_k+q], with
+smeared projectors P = Σ_n δ(ε_n − E_F)|n⟩⟨n|, whose gradient (divided differences of δ between
+bands) stays finite at degenerate bands, where eigenvector gradients diverge.
+
+Validation adds `val_epc_loss` (over `--epc-val` fixed validation items, default 50, with every
+mode and the whole mesh) to `log.csv`, and `epc_loss` to `batches.csv` (NaN on steps without an
+EPC term). `best.pt` is chosen by val loss + W × val_epc_loss. The EPC split is the band data's,
+per unique structure.
+
 ## Tests
 
 ```bash

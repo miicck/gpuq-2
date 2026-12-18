@@ -27,11 +27,25 @@ EPC_COLUMNS = [
     "lambda.x q weights",
     "smearing (smearing)",
     "lambda (smearing)",
+    "k grid x",
+    "k grid y",
+    "k grid z",
 ]
 
 
 def _wrap(x: np.ndarray) -> np.ndarray:
     return (x + 0.5) % 1.0 - 0.5
+
+
+def dft_k_grid(row: dict) -> tuple[int, int, int] | None:
+    """
+    The calculation's k grid (from its QE input's K_POINTS automatic, the la2F grid that the
+    DFT lambdas are summed over; shift dropped), or None if not recorded.
+    """
+    grid = [row.get(f"k grid {x}") for x in "xyz"]
+    if any(n is None or int(n) < 1 for n in grid):
+        return None
+    return tuple(int(n) for n in grid)
 
 
 def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
@@ -105,6 +119,7 @@ def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
         "modes": modes,
         "lam": lam,
         "weights": weights,
+        "k_grid": dft_k_grid(row),
         "smearings": smear,
         "lambda_smearing": None if ls is None else np.asarray(ls, dtype=np.float64),
     }
@@ -123,26 +138,29 @@ def k_mesh(lattice: np.ndarray, spacing: float) -> tuple[int, int, int]:
 
 def load_records(
     bands_path: str,
-    split: str,
+    split: str | None,
     limit: int | None,
     max_atoms: int,
     exclude_z: frozenset[int] | None,
     seed: int = 0,
 ) -> list[dict]:
     """
-    EPC records of the structures in `split` of the band data (its split is per unique
-    structure, so no structure the model was fitted to leaks in through another calculation).
+    EPC records of the structures in `split` (None: every split, each record's in its
+    "split") of the band data, whose split is per unique structure, so no structure the model
+    was fitted to leaks in through another calculation.
     """
     import polars as pl
     from epcdata.paths import load_local_dataset_lazy
 
     primary = load_local_dataset_lazy()
+    bands = pl.scan_parquet(bands_path)
+    if split is not None:
+        bands = bands.filter(pl.col("split") == split)
     split_structs = (
-        pl.scan_parquet(bands_path)
-        .filter(pl.col("split") == split)
-        .select("id")
+        bands.select("id", "split")
         .join(primary.select("id", "unique structure index"), on="id")
-        .select("unique structure index")
+        .select("unique structure index", "split")
+        .unique("unique structure index")
     )
     lf = (
         primary.select(EPC_COLUMNS)
@@ -151,7 +169,7 @@ def load_records(
             & pl.col("matdyn eigenvectors real").is_not_null()
             & pl.col("atomic numbers").list.len().is_between(1, max_atoms)
         )
-        .join(split_structs, on="unique structure index", how="semi")
+        .join(split_structs, on="unique structure index")
     )
     if exclude_z:
         lf = lf.filter(
@@ -164,6 +182,7 @@ def load_records(
     for row in df.iter_rows(named=True):
         rec = epc_record(row)
         if rec is not None:
+            rec["split"] = row["split"]
             out.append(rec)
             if limit is not None and len(out) >= limit:
                 break

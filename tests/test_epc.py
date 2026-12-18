@@ -7,6 +7,8 @@ from gpuq.epc import (
     build_supercell,
     coupling,
     epc_lambda,
+    lambda_estimate,
+    lambda_item,
     parameter_response,
     perturbation_matrices,
     self_consistent_fermi_level,
@@ -164,3 +166,108 @@ def test_self_consistent_fermi_level_is_used(model):
     assert out["e_fermi"] == ef
     fixed = epc_lambda(model, FRAC, LATTICE, Z, q, [300.0], modes, e_fermi=ef, **kw)
     np.testing.assert_allclose(out["lambda"], fixed["lambda"])
+
+
+def test_smeared_projector_gradient_is_finite_at_degeneracy():
+    from gpuq.epc import smeared_projector
+
+    torch.manual_seed(0)
+    X = torch.randn(5, 5, dtype=torch.complex128)
+
+    def f(X):
+        return smeared_projector(0.5 * (X + X.conj().T), 0.7)
+
+    torch.autograd.gradcheck(f, (X.requires_grad_(),))
+    # an exactly degenerate H: eigenvector gradients would be infinite, P's is not
+    H = torch.diag(torch.tensor([-0.2, 0.1, 0.1, 0.1, 0.9], dtype=torch.complex128))
+    torch.autograd.gradcheck(f, (H.requires_grad_(),))
+
+
+def lambda_inputs(model, q):
+    rng = np.random.default_rng(3)
+    modes = rng.normal(size=(3, 2, 3)) + 1j * rng.normal(size=(3, 2, 3))
+    modes /= np.linalg.norm(modes.reshape(3, -1), axis=1)[:, None, None]
+    freqs = np.array([10.0, 250.0, 420.0])  # the first is below 20 cm^-1: left out
+    kw = dict(mesh=(3, 3, 2), sigma=0.8)
+    item = lambda_item(
+        FRAC, LATTICE, Z, q, freqs, modes, n_electrons=8, neighbors=model.cfg.neighbors, **kw
+    )
+    return freqs, modes, kw, item
+
+
+@pytest.mark.parametrize("q", [[0.0, 0.0, 0.0], [1 / 3, 0.0, 0.5]])
+def test_lambda_estimate_matches_epc_lambda(model, q):
+    q = np.array(q)
+    freqs, modes, kw, item = lambda_inputs(model, q)
+    with torch.no_grad():
+        est = lambda_estimate(model, item)
+    ref = epc_lambda(model, FRAC, LATTICE, Z, q, freqs, modes, **kw)
+    assert item["kept"].tolist() == [False, True, True]
+    assert ref["lambda"][1:].min() > 1e-3
+    np.testing.assert_allclose(est["lambda"].numpy(), ref["lambda"][1:], rtol=1e-8)
+    np.testing.assert_allclose(float(est["dos"]), ref["dos"], rtol=1e-8)
+    np.testing.assert_allclose(float(est["e_fermi"]), ref["e_fermi"], atol=1e-8)
+
+
+def test_lambda_estimate_sampled_is_unbiased(model):
+    q = np.array([1 / 3, 0.0, 0.5])
+    _, _, _, item = lambda_inputs(model, q)
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        exact = lambda_estimate(model, item)["lambda"]
+        draws = torch.stack([lambda_estimate(model, item, 8, g)["lambda"] for _ in range(100)])
+    se = draws.std(0) / np.sqrt(len(draws))
+    assert ((draws.mean(0) - exact).abs() < 4 * se + 1e-9).all()
+    assert (draws.std(0) > 0).all()  # really sampled
+
+
+def test_lambda_estimate_whole_mesh_when_it_fits(model):
+    _, _, _, item = lambda_inputs(model, np.array([1 / 3, 0.0, 0.5]))  # 3 x 3 x 2 mesh
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        exact = lambda_estimate(model, item)["lambda"]
+        for max_k in (18, 100):  # no sampling: exactly the whole-mesh sum
+            same = lambda_estimate(model, item, max_k, g)["lambda"]
+            np.testing.assert_allclose(same.numpy(), exact.numpy(), rtol=1e-12)
+        assert not torch.allclose(lambda_estimate(model, item, 17, g)["lambda"], exact)
+
+
+def test_lambda_estimate_gradient_matches_finite_difference(model):
+    q = np.array([1 / 3, 0.0, 0.5])
+    _, _, _, item = lambda_inputs(model, q)
+    model.zero_grad()
+    lam = lambda_estimate(model, item)["lambda"]
+    lam.sum().backward()
+    for p in [model.bond_head[0].weight, model.onsite_head[-1].bias]:
+        idx = tuple(int(i) for i in torch.nonzero(p.grad.abs() == p.grad.abs().max())[0])
+        h, p0 = 1e-4, p.data[idx].item()  # smaller h: noise from E_F's bisection shows
+        vals = []
+        for x in (p0 + h, p0 - h):
+            p.data[idx] = x
+            with torch.no_grad():
+                vals.append(float(lambda_estimate(model, item)["lambda"].sum()))
+        p.data[idx] = p0
+        fd = (vals[0] - vals[1]) / (2 * h)
+        assert abs(fd) > 1e-4
+        np.testing.assert_allclose(p.grad[idx].item(), fd, rtol=1e-4)
+    model.zero_grad()
+
+
+def test_lambda_estimate_detached_fermi_surface(model):
+    q = np.array([1 / 3, 0.0, 0.5])
+    _, _, _, item = lambda_inputs(model, q)
+    p = model.bond_head[0].weight
+    grads = []
+    for detach in (False, True):
+        model.zero_grad()
+        out = lambda_estimate(model, item, detach_fs=detach)
+        out["lambda"].sum().backward()
+        grads.append(p.grad.clone())
+        if detach:
+            assert not out["dos"].requires_grad and not out["e_fermi"].requires_grad
+        else:
+            lam_full = out["lambda"].detach()
+    model.zero_grad()
+    np.testing.assert_allclose(out["lambda"].detach().numpy(), lam_full.numpy(), rtol=1e-10)
+    assert grads[1].abs().max() > 0  # still trains the electron-phonon matrix
+    assert not torch.allclose(grads[0], grads[1])  # but not the Fermi surface
