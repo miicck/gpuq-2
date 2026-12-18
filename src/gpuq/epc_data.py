@@ -51,8 +51,10 @@ class EpcDataset(torch.utils.data.Dataset):
     The (calculation, q) pairs of `split` that the model's lambda can be compared at: one of
     the calculation's smearings within 5% of smearing_ev (whose DFT lambdas are the target, and
     which the TB sum uses too), a supercell of at most max_sc_atoms, a basis whose valence
-    electron count is known, and a mode above 20 cm^-1. Items are epc.lambda_item's, plus "id",
-    "lam_dft" and "groups" (degenerate-mode labels) of the kept modes.
+    electron count is known, and a usable mode: above 20 cm^-1, in a group of degenerate modes
+    whose DFT lambdas are all in [0, max_dft_lambda] (larger ones, up to ~1000 at Gamma, are
+    double-delta noise). Items are epc.lambda_item's, restricted to the usable modes, plus "id",
+    "lam_dft" and "groups" (degenerate-mode labels) of those modes.
     """
 
     def __init__(
@@ -65,6 +67,7 @@ class EpcDataset(torch.utils.data.Dataset):
         k_spacing: float = 0.2,
         max_sc_atoms: int = 48,
         exclude_z: frozenset[int] | None = None,
+        max_dft_lambda: float = 10.0,
         limit: int | None = None,
         seed: int = 0,
     ):
@@ -83,7 +86,7 @@ class EpcDataset(torch.utils.data.Dataset):
         self.smearings = _Ragged(df["smearings"], np.float64)
         self.neighbors, self.k_spacing, self.smearing_ev = neighbors, k_spacing, smearing_ev
         valence = basis.valence_table(100).numpy()
-        self.items = []  # (calculation, q index, smearing index, sigma, n_electrons)
+        self.items = []  # (calculation, q index, smearing index, sigma, n_electrons, usable)
         for r in range(len(self.ids)):
             z = self.z[r]
             found = stored_smearing(self.smearings[r], smearing_ev)
@@ -92,13 +95,16 @@ class EpcDataset(torch.utils.data.Dataset):
             n_el = int(valence[z].sum())
             q = self.q[r]
             freqs = self.freqs[r].reshape(len(q), -1)
+            lam = self.lam[r].reshape(len(q), len(self.smearings[r]), -1)[:, found[0]]
             for iq in range(len(q)):
                 try:
                     n_sc = int(np.prod(supercell_size(q[iq]))) * len(z)
                 except ValueError:
                     continue
-                if n_sc <= max_sc_atoms and (freqs[iq] > 20.0).any():
-                    self.items.append((r, iq, found[0], found[1], n_el))
+                kept = freqs[iq] > 20.0
+                usable = usable_modes(lam[iq][kept], freqs[iq][kept], max_dft_lambda)
+                if n_sc <= max_sc_atoms and usable.any():
+                    self.items.append((r, iq, found[0], found[1], n_el, usable))
         if limit is not None and limit < len(self.items):
             pick = np.random.default_rng(seed).choice(len(self.items), limit, replace=False)
             self.items = [self.items[i] for i in np.sort(pick)]
@@ -107,7 +113,7 @@ class EpcDataset(torch.utils.data.Dataset):
         return len(self.items)
 
     def __getitem__(self, i: int) -> dict:
-        r, iq, s, sigma, n_el = self.items[i]
+        r, iq, s, sigma, n_el, usable = self.items[i]
         z, q = self.z[r], self.q[r]
         nat, nq, ns = len(z), len(q), len(self.smearings[r])
         nm = 3 * nat
@@ -127,7 +133,10 @@ class EpcDataset(torch.utils.data.Dataset):
             n_el,
             self.neighbors,
         )
-        kept = item["kept"]
+        kept = item["kept"].copy()
+        kept[kept] = usable
+        item["kept"] = kept
+        item["a"], item["w"] = item["a"][usable], item["w"][usable]
         item["id"] = self.ids[r]
         item["lam_dft"] = self.lam[r].reshape(nq, ns, nm)[iq, s][kept].astype(np.float64)
         item["groups"] = degenerate_groups(freqs[kept])
@@ -153,6 +162,17 @@ class EpcDataset(torch.utils.data.Dataset):
             collate_fn=_identity,
             persistent_workers=shuffle and workers > 0,
         )
+
+
+def usable_modes(lam_dft: np.ndarray, freqs: np.ndarray, max_dft_lambda: float) -> np.ndarray:
+    """
+    Which modes (with DFT lambdas lam_dft and frequencies freqs, cm^-1) are in a degenerate
+    group whose lambdas are all in [0, max_dft_lambda]: a whole group goes, as only its sum is
+    meaningful.
+    """
+    groups = degenerate_groups(freqs)
+    bad = (lam_dft < 0) | (lam_dft > max_dft_lambda) | ~np.isfinite(lam_dft)
+    return ~np.isin(groups, groups[bad])
 
 
 def epc_loss(

@@ -160,6 +160,9 @@ As in gpuq:
   0.5), whose gradient falls off for the worst-fit items (`--epc-robust huber` for a Huber loss);
 - the summed λ of the term's groups adds one more such term, times `--epc-total-weight`
   (default 1);
+- groups of degenerate modes with a DFT λ below 0 or above `--epc-max-dft-lambda` (default 10)
+  are left out: 695 of the 5.1M modes above 20 cm⁻¹ at 0.02 Ry exceed 10 (up to 940, two thirds of them at Γ), which
+  is double-delta noise;
 - TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
   `--epc-unphysical-weight` (default 0.3) times their excess, whatever the target.
 

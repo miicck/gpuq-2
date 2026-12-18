@@ -5,7 +5,7 @@ import torch
 
 from gpuq.epc import RY_EV, lambda_estimate
 from gpuq.epc_compare import epc_record
-from gpuq.epc_data import EpcDataset, epc_loss
+from gpuq.epc_data import EpcDataset, epc_loss, usable_modes
 from tests.test_epc_compare import synthetic_row
 from tests.test_model import make_model
 
@@ -56,6 +56,14 @@ def test_dataset_items(tmp_path, model):
     assert len(EpcDataset(path, "train", max_sc_atoms=4, **kw)) == 3  # 1 or 2 cells: 2 or 4 atoms
     assert len(EpcDataset(path, "train", smearing_ev=0.1, **kw)) == 0
     assert len(EpcDataset(path, "val", **kw)) == 4
+    # groups of modes with unusable DFT lambdas are left out, and items left with none
+    assert len(EpcDataset(path, "train", max_dft_lambda=-1.0, **kw)) == 0
+    cap = float(np.median(item["lam_dft"]))
+    cut = [it for it in EpcDataset(path, "train", max_dft_lambda=cap, **kw)]
+    cut = next(it for it in cut if np.allclose(it["q"], rec["q"][2]))
+    assert 0 < len(cut["lam_dft"]) < 6 and (cut["lam_dft"] <= cap).all()
+    assert len(cut["a"]) == len(cut["w"]) == len(cut["groups"]) == cut["kept"].sum()
+    np.testing.assert_allclose(cut["lam_dft"], rec["lam"][2, s][cut["kept"]], rtol=1e-6)
 
     dl = ds.loader(workers=0, seed=1)
     out = lambda_estimate(model.float(), next(iter(dl)), n_k=4)
@@ -101,3 +109,9 @@ def test_epc_loss_cauchy_total_and_unphysical():
     base = epc_loss(big, [5.0, 1.0], [0, 1], max_lambda=3.0, unphysical_weight=0.0)
     full = epc_loss(big, [5.0, 1.0], [0, 1], max_lambda=3.0, unphysical_weight=0.3)
     np.testing.assert_allclose(float(full - base), 0.3 * 2.0 / 2)
+
+
+def test_usable_modes_drops_whole_degenerate_groups():
+    freqs = np.array([100.0, 100.5, 200.0, 300.0, 300.2])
+    lam = np.array([0.1, 12.0, 0.2, -0.1, 0.3])
+    assert usable_modes(lam, freqs, 10.0).tolist() == [False, False, True, False, False]

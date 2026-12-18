@@ -291,6 +291,13 @@ def main():
         help="leave out q-points whose commensurate supercell has more atoms",
     )
     p.add_argument(
+        "--epc-max-dft-lambda",
+        type=float,
+        default=10.0,
+        help="leave out groups of degenerate modes with a DFT lambda above this or below 0 "
+        "(double-delta noise)",
+    )
+    p.add_argument(
         "--epc-floor",
         type=float,
         default=0.01,
@@ -410,6 +417,7 @@ def main():
             smearing_ev=a.epc_smearing,
             k_spacing=a.epc_k_spacing,
             max_sc_atoms=a.epc_max_sc_atoms,
+            max_dft_lambda=a.epc_max_dft_lambda,
             exclude_z=exclude,
         )
         epc_train = EpcDataset(a.epc_data, "train", **epc_args)
