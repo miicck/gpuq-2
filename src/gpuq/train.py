@@ -161,7 +161,7 @@ def evaluate(model, loader, loss_fn, device, count_offset: bool = True) -> dict:
 
 
 @torch.no_grad()
-def evaluate_epc(model, ds, floor: float) -> float:
+def evaluate_epc(model, ds, loss_args: dict) -> float:
     """Mean epc_loss over the EPC dataset, every mode, Fermi-surface sums over the whole mesh."""
     from gpuq.epc import lambda_estimate
     from gpuq.epc_data import epc_loss
@@ -173,7 +173,7 @@ def evaluate_epc(model, ds, floor: float) -> float:
             lam = lambda_estimate(model, item)["lambda"]
         except (torch.linalg.LinAlgError, ValueError):
             continue
-        losses.append(float(epc_loss(lam, item["lam_dft"], item["groups"], floor)))
+        losses.append(float(epc_loss(lam, item["lam_dft"], item["groups"], **loss_args)))
     model.train()
     return float(np.mean(losses)) if losses else float("nan")
 
@@ -294,7 +294,38 @@ def main():
         "--epc-floor",
         type=float,
         default=0.01,
-        help="EPC loss: Huber on log(floor + lambda) of each group of degenerate modes",
+        help="EPC loss: on log(floor + lambda) of each group of degenerate modes",
+    )
+    p.add_argument(
+        "--epc-robust",
+        choices=["cauchy", "huber"],
+        default="cauchy",
+        help="EPC loss per group: Cauchy (gradient falls off beyond --epc-robust-scale) or Huber "
+        "(constant beyond it)",
+    )
+    p.add_argument(
+        "--epc-robust-scale",
+        type=float,
+        default=0.5,
+        help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
+    )
+    p.add_argument(
+        "--epc-total-weight",
+        type=float,
+        default=1.0,
+        help="EPC loss: weight of the term on the summed lambda of the term's groups",
+    )
+    p.add_argument(
+        "--epc-max-lambda",
+        type=float,
+        default=3.0,
+        help="TB lambdas of a group above this are penalised (DFT's reach ~1.5)",
+    )
+    p.add_argument(
+        "--epc-unphysical-weight",
+        type=float,
+        default=0.3,
+        help="weight of the penalty on TB lambdas above --epc-max-lambda (0: off)",
     )
     p.add_argument(
         "--epc-detach-fs",
@@ -387,6 +418,14 @@ def main():
         epc_iter = iter(epc_train.loader(workers=min(a.workers, 2), seed=a.seed))
         epc_rng = np.random.default_rng(a.seed)
         epc_gen = torch.Generator().manual_seed(a.seed)
+    epc_loss_args = dict(
+        floor=a.epc_floor,
+        robust=a.epc_robust,
+        scale=a.epc_robust_scale,
+        total_weight=a.epc_total_weight,
+        max_lambda=a.epc_max_lambda,
+        unphysical_weight=a.epc_unphysical_weight,
+    )
 
     def epc_term():
         """One (calculation, q)'s EPC loss on some of its modes; None if it fails."""
@@ -397,7 +436,7 @@ def main():
             lam = out["lambda"]
         except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
             return None
-        loss = epc_loss(lam, item["lam_dft"][modes], groups, a.epc_floor)
+        loss = epc_loss(lam, item["lam_dft"][modes], groups, **epc_loss_args)
         return loss if torch.isfinite(loss) else None
 
     if a.loss == "band":
@@ -544,7 +583,7 @@ def main():
                 )
                 n_val = len(val_ds) if finished else len(val_sub)
                 band_val_time = time.time() - t_val
-                v["epc_loss"] = evaluate_epc(model, epc_val, a.epc_floor) if epc_on else math.nan
+                v["epc_loss"] = evaluate_epc(model, epc_val, epc_loss_args) if epc_on else math.nan
                 log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
                 if not finished:  # budget the full validation (+20%) before the deadline
                     final_val_time = 1.2 * (

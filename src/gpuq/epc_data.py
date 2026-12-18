@@ -160,12 +160,23 @@ def epc_loss(
     lam_dft,
     groups,
     floor: float = 0.01,
-    delta: float = 1.0,
+    robust: str = "cauchy",
+    scale: float = 0.5,
+    total_weight: float = 1.0,
+    max_lambda: float = 3.0,
+    unphysical_weight: float = 0.3,
 ) -> torch.Tensor:
     """
-    Mean Huber loss (quadratic below delta) on log(floor + lambda) of each group of degenerate
-    modes (whose individual lambdas depend on the arbitrary basis of the degenerate subspace):
-    relative errors where lambda is well above floor, absolute ones below.
+    Loss on lambda per group of degenerate modes (whose individual lambdas depend on the
+    arbitrary basis of the degenerate subspace), on r = log(floor + lambda_TB) -
+    log(floor + lambda_DFT): relative errors where lambda is well above floor, absolute ones
+    below. Each r costs rho(r), ~r^2 / 2 for |r| << scale: with robust="cauchy",
+    scale^2 / 2 log(1 + (r / scale)^2), whose gradient falls off beyond scale so that the worst
+    fit items don't dominate; with "huber", quadratic up to scale, linear beyond.
+
+    The loss is the mean rho over groups, plus total_weight x rho of the groups' summed lambda,
+    plus unphysical_weight x the mean excess of the TB groups' lambdas over max_lambda (which
+    needs no target, so catches blow-ups whatever the DFT data says).
     """
     groups = torch.as_tensor(groups, device=lam_tb.device)
     n = int(groups.max()) + 1
@@ -173,9 +184,21 @@ def epc_loss(
     dft = lam_tb.new_zeros(n).index_add_(
         0, groups, torch.as_tensor(lam_dft, dtype=lam_tb.dtype, device=lam_tb.device)
     )
-    return torch.nn.functional.huber_loss(
-        torch.log(floor + tb.clamp(min=0)), torch.log(floor + dft.clamp(min=0)), delta=delta
-    )
+
+    def rho(x, y):
+        r = torch.log(floor + x.clamp(min=0)) - torch.log(floor + y.clamp(min=0))
+        if robust == "cauchy":
+            return 0.5 * scale**2 * torch.log1p((r / scale) ** 2)
+        if robust == "huber":
+            return torch.nn.functional.huber_loss(r, torch.zeros_like(r), "none", delta=scale)
+        raise ValueError(f"unknown robust loss {robust!r}")
+
+    loss = rho(tb, dft).mean()
+    if total_weight:
+        loss = loss + total_weight * rho(tb.sum(), dft.sum())
+    if unphysical_weight:
+        loss = loss + unphysical_weight * (tb - max_lambda).clamp(min=0).mean()
+    return loss
 
 
 def sample_groups(groups, n: int, rng: np.random.Generator):

@@ -151,10 +151,19 @@ uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
 
 Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
 batch's. The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
-`--epc-smearing` (default 0.272 eV). The loss is a Huber loss on log(`--epc-floor` + λ) (floor
-default 0.01) per group of degenerate modes. It is relative where λ is well above the floor,
-absolute below, and it doesn't depend on the basis chosen within a degenerate subspace. To keep
-each step cheap:
+`--epc-smearing` (default 0.272 eV). The loss is on r = log(`--epc-floor` + λ) − log(floor +
+λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
+the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
+As in gpuq:
+
+- each r costs a Cauchy loss, s²/2 · log(1 + (r/s)²) with s = `--epc-robust-scale` (default
+  0.5), whose gradient falls off for the worst-fit items (`--epc-robust huber` for a Huber loss);
+- the summed λ of the term's groups adds one more such term, times `--epc-total-weight`
+  (default 1);
+- TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
+  `--epc-unphysical-weight` (default 0.3) times their excess, whatever the target.
+
+To keep each step cheap:
 
 - only `--epc-groups` random groups of modes (default 2) are computed, so the forward-mode
   passes for ∂H/∂u go along those modes only, vectorised and checkpointed;

@@ -63,13 +63,41 @@ def test_dataset_items(tmp_path, model):
     assert out["lambda"].shape == (6,) and torch.isfinite(out["lambda"]).all()
 
 
+PLAIN_HUBER = dict(robust="huber", scale=1.0, total_weight=0.0, unphysical_weight=0.0)
+
+
 def test_epc_loss_compares_degenerate_groups():
     tb = torch.tensor([0.1, 0.3, 0.2], dtype=torch.float64, requires_grad=True)
     groups = np.array([0, 0, 1])
     # the degenerate pair's split doesn't matter, only its sum
     assert float(epc_loss(tb.detach(), [0.25, 0.15, 0.2], groups)) < 1e-12
-    loss = epc_loss(tb, [0.2, 0.0, 0.1], groups)
+    loss = epc_loss(tb, [0.2, 0.0, 0.1], groups, **PLAIN_HUBER)
     expect = 0.5 * np.mean(np.log([0.41 / 0.21, 0.21 / 0.11]) ** 2)  # Huber: quadratic below 1
     np.testing.assert_allclose(loss.item(), expect)
     loss.backward()
     assert tb.grad[0] == tb.grad[1] > 0
+
+
+def test_epc_loss_cauchy_total_and_unphysical():
+    tb = torch.tensor([0.1, 0.3, 0.2], dtype=torch.float64)
+    groups, dft = np.array([0, 0, 1]), [0.2, 0.0, 0.1]
+    r = np.log([0.41 / 0.21, 0.21 / 0.11])
+    rt = np.log(0.61 / 0.31)
+    cauchy = lambda x: 0.125 * np.log1p((x / 0.5) ** 2)  # noqa: E731
+    np.testing.assert_allclose(
+        float(epc_loss(tb, dft, groups, total_weight=0.0)), np.mean(cauchy(r))
+    )
+    np.testing.assert_allclose(
+        float(epc_loss(tb, dft, groups, total_weight=2.0)), np.mean(cauchy(r)) + 2 * cauchy(rt)
+    )
+    # the Cauchy loss's gradient falls off for large errors, Huber's doesn't
+    far = torch.tensor([100.0], dtype=torch.float64, requires_grad=True)
+    near = torch.tensor([1.0], dtype=torch.float64, requires_grad=True)
+    for x in (far, near):
+        epc_loss(x, [0.5], [0], total_weight=0.0, unphysical_weight=0.0).backward()
+    assert far.grad < near.grad
+    # groups above max_lambda are penalised by their excess, whatever the target
+    big = torch.tensor([5.0, 1.0], dtype=torch.float64)
+    base = epc_loss(big, [5.0, 1.0], [0, 1], max_lambda=3.0, unphysical_weight=0.0)
+    full = epc_loss(big, [5.0, 1.0], [0, 1], max_lambda=3.0, unphysical_weight=0.3)
+    np.testing.assert_allclose(float(full - base), 0.3 * 2.0 / 2)
