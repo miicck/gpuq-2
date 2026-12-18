@@ -177,6 +177,12 @@ To keep each step cheap:
 - E_F and N_F come from the whole mesh (`--epc-k-spacing`, default 0.2 Å⁻¹);
 - q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
 
+Items are drawn with probability proportional to their q's Brillouin-zone weight (from lambda.x,
+stored by `gpuq-prepare-epc`; uniform over a calculation's q for the 1% without), so each
+calculation is drawn equally often and its q as they count towards its λ, as in gpuq.
+`--no-epc-q-weighted` draws (calculation, q) items uniformly, which over-represents high-symmetry
+q and calculations with many q.
+
 This costs about 0.65 s per term on an RTX 5090, against about 0.08 s for a band step of 32
 structures. A term's gradient norm is typically 2–50, well above the band loss's and `--clip`
 (1), so with W = 1 a step with an EPC term is mostly that term's. In a 10-minute fine-tune of a

@@ -18,7 +18,8 @@ from gpuq.orbitals import ElementBasis
 
 
 def prepare_epc(out_path: str, bands_path: str, max_atoms: int = 16) -> None:
-    """One row per calculation: structure, q (fractional), frequencies (cm^-1), unit
+    """One row per calculation: structure, q (fractional), their Brillouin-zone weights (null
+    where lambda.x's weights couldn't be matched to the q), frequencies (cm^-1), unit
     dynamical-matrix eigenvectors and lambda_{q nu} at every stored smearing (Ry)."""
     recs = load_records(bands_path, None, None, max_atoms, None)
     rows = [
@@ -29,6 +30,7 @@ def prepare_epc(out_path: str, bands_path: str, max_atoms: int = 16) -> None:
             "frac": r["frac"].ravel().tolist(),
             "lattice": r["lattice"].ravel().tolist(),
             "q": r["q"].ravel().tolist(),
+            "q_weights": None if r["weights"] is None else r["weights"].tolist(),
             "freqs": r["freqs"].ravel().tolist(),
             "modes_re": r["modes"].real.astype(np.float32).ravel().tolist(),
             "modes_im": r["modes"].imag.astype(np.float32).ravel().tolist(),
@@ -53,7 +55,10 @@ class EpcDataset(torch.utils.data.Dataset):
     which the TB sum uses too), a supercell of at most max_sc_atoms, a basis whose valence
     electron count is known, and a usable mode: above 20 cm^-1, in a group of degenerate modes
     whose DFT lambdas are all in [0, max_dft_lambda] (larger ones, up to ~1000 at Gamma, are
-    double-delta noise). Items are epc.lambda_item's, restricted to the usable modes, plus "id",
+    double-delta noise). A shuffled loader draws items with probability proportional to their
+    q's Brillouin-zone weight (uniform over a calculation's q where it has none), so that each
+    calculation is drawn equally often and its q as they count towards its lambda. Items are
+    epc.lambda_item's, restricted to the usable modes, plus "id",
     "lam_dft" and "groups" (degenerate-mode labels) of those modes.
     """
 
@@ -86,7 +91,9 @@ class EpcDataset(torch.utils.data.Dataset):
         self.smearings = _Ragged(df["smearings"], np.float64)
         self.neighbors, self.k_spacing, self.smearing_ev = neighbors, k_spacing, smearing_ev
         valence = basis.valence_table(100).numpy()
+        q_weights = df["q_weights"].to_list() if "q_weights" in df.columns else [None] * len(df)
         self.items = []  # (calculation, q index, smearing index, sigma, n_electrons, usable)
+        self.weights = []  # Brillouin-zone weight of each item's q
         for r in range(len(self.ids)):
             z = self.z[r]
             found = stored_smearing(self.smearings[r], smearing_ev)
@@ -105,9 +112,12 @@ class EpcDataset(torch.utils.data.Dataset):
                 usable = usable_modes(lam[iq][kept], freqs[iq][kept], max_dft_lambda)
                 if n_sc <= max_sc_atoms and usable.any():
                     self.items.append((r, iq, found[0], found[1], n_el, usable))
+                    qw = q_weights[r]
+                    self.weights.append(1.0 / len(q) if qw is None else float(qw[iq]))
         if limit is not None and limit < len(self.items):
             pick = np.random.default_rng(seed).choice(len(self.items), limit, replace=False)
             self.items = [self.items[i] for i in np.sort(pick)]
+            self.weights = [self.weights[i] for i in np.sort(pick)]
 
     def __len__(self) -> int:
         return len(self.items)
@@ -142,18 +152,15 @@ class EpcDataset(torch.utils.data.Dataset):
         item["groups"] = degenerate_groups(freqs[kept])
         return item
 
-    def loader(self, workers: int = 2, seed: int = 0, shuffle: bool = True):
-        """Endless random items (with replacement), or, unshuffled, each item once in order."""
-        sampler = (
-            torch.utils.data.RandomSampler(
-                self,
-                replacement=True,
-                num_samples=2**31 - 1,
-                generator=torch.Generator().manual_seed(seed),
-            )
-            if shuffle
-            else None
-        )
+    def loader(
+        self, workers: int = 2, seed: int = 0, shuffle: bool = True, q_weighted: bool = True
+    ):
+        """
+        Endless random items (with replacement; by their q's weight, or uniformly without
+        q_weighted), or, unshuffled, each item once in order.
+        """
+        weights = self.weights if q_weighted else [1.0] * len(self)
+        sampler = _EndlessWeightedSampler(weights, seed) if shuffle else None
         return torch.utils.data.DataLoader(
             self,
             batch_size=None,
@@ -162,6 +169,19 @@ class EpcDataset(torch.utils.data.Dataset):
             collate_fn=_identity,
             persistent_workers=shuffle and workers > 0,
         )
+
+
+class _EndlessWeightedSampler(torch.utils.data.Sampler):
+    """Endless indices drawn with replacement, with probability proportional to weights."""
+
+    def __init__(self, weights, seed: int = 0, chunk: int = 1024):
+        self.weights = torch.as_tensor(weights, dtype=torch.float64)
+        self.seed, self.chunk = seed, chunk
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(self.seed)
+        while True:
+            yield from torch.multinomial(self.weights, self.chunk, True, generator=g).tolist()
 
 
 def usable_modes(lam_dft: np.ndarray, freqs: np.ndarray, max_dft_lambda: float) -> np.ndarray:

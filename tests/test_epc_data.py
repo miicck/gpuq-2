@@ -10,7 +10,7 @@ from tests.test_epc_compare import synthetic_row
 from tests.test_model import make_model
 
 
-def write_epc(path, splits=("train", "val")):
+def write_epc(path, splits=("train", "val"), q_weights=True):
     rows = []
     for n, split in enumerate(splits):
         rec = epc_record({**synthetic_row(n)[0], "id": f"c{n}"})
@@ -22,6 +22,7 @@ def write_epc(path, splits=("train", "val")):
                 "frac": rec["frac"].ravel().tolist(),
                 "lattice": rec["lattice"].ravel().tolist(),
                 "q": rec["q"].ravel().tolist(),
+                **({"q_weights": rec["weights"].tolist()} if q_weights else {}),
                 "freqs": rec["freqs"].ravel().tolist(),
                 "modes_re": rec["modes"].real.ravel().tolist(),
                 "modes_im": rec["modes"].imag.ravel().tolist(),
@@ -64,6 +65,19 @@ def test_dataset_items(tmp_path, model):
     assert 0 < len(cut["lam_dft"]) < 6 and (cut["lam_dft"] <= cap).all()
     assert len(cut["a"]) == len(cut["w"]) == len(cut["groups"]) == cut["kept"].sum()
     np.testing.assert_allclose(cut["lam_dft"], rec["lam"][2, s][cut["kept"]], rtol=1e-6)
+
+    # drawn by q's Brillouin-zone weight, or uniformly without (or with no weights stored)
+    np.testing.assert_allclose(ds.weights, rec["weights"])
+    for loader, expect in [
+        (ds.loader(workers=0), rec["weights"]),
+        (ds.loader(workers=0, q_weighted=False), [0.25] * 4),
+    ]:
+        it = iter(loader)
+        qs = [tuple(next(it)["q"]) for _ in range(400)]
+        freq = [sum(np.allclose(x, q) for x in qs) / len(qs) for q in rec["q"]]
+        np.testing.assert_allclose(freq, expect, atol=0.08)
+    write_epc(tmp_path / "unweighted.parquet", q_weights=False)
+    assert EpcDataset(tmp_path / "unweighted.parquet", "train", **kw).weights == [0.25] * 4
 
     dl = ds.loader(workers=0, seed=1)
     out = lambda_estimate(model.float(), next(iter(dl)), n_k=4)

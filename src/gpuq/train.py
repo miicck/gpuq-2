@@ -298,6 +298,12 @@ def main():
         help="leave out q-points whose commensurate supercell has more atoms",
     )
     p.add_argument(
+        "--epc-q-weighted",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="draw EPC items by their q's Brillouin-zone weight (else uniformly over items)",
+    )
+    p.add_argument(
         "--epc-max-dft-lambda",
         type=float,
         default=10.0,
@@ -430,7 +436,9 @@ def main():
         epc_train = EpcDataset(a.epc_data, "train", **epc_args)
         epc_val = EpcDataset(a.epc_data, "val", limit=a.epc_val, **epc_args)
         print(f"EPC: {len(epc_train)} train / {len(epc_val)} val (calculation, q) items")
-        epc_iter = iter(epc_train.loader(workers=min(a.workers, 2), seed=a.seed))
+        epc_iter = iter(
+            epc_train.loader(workers=min(a.workers, 2), seed=a.seed, q_weighted=a.epc_q_weighted)
+        )
         epc_rng = np.random.default_rng(a.seed)
         epc_gen = torch.Generator().manual_seed(a.seed)
     epc_loss_args = dict(
