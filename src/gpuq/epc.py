@@ -486,7 +486,9 @@ def smeared_projector(H: torch.Tensor, sigma: float) -> torch.Tensor:
     return _SmearedProjector.apply(H, sigma)
 
 
-def fermi_surface_sum(model, batch, tb, resp, k, q, e_fermi, sigma: float) -> torch.Tensor:
+def fermi_surface_sum(
+    model, batch, tb, resp, k, q, e_fermi, sigma: float, detach_fs: bool = False
+) -> torch.Tensor:
     """
     T_v(k) = sum_mn |g^v_mn(k, q)|^2 delta(e_{m k+q} - E_F) delta(e_{n k} - E_F) (V, K) for the
     V perturbations of resp (e.g. response along modes), with g as in `coupling`. Differentiable with
@@ -496,6 +498,8 @@ def fermi_surface_sum(model, batch, tb, resp, k, q, e_fermi, sigma: float) -> to
         A = L_{k+q}^-1 dH L_k^-H - (H'_{k+q} D + D H'_k) / 2,   D = L_{k+q}^-1 dS L_k^-H,
 
     whose elements between eigenvectors are g's: eps dS's mean energy is applied by H'.
+
+    detach_fs: don't differentiate through the projectors (the Fermi surface), only through A.
     """
     layout = model.layout(batch)
     kq = k + torch.as_tensor(q, dtype=k.dtype, device=k.device)
@@ -522,8 +526,9 @@ def fermi_surface_sum(model, batch, tb, resp, k, q, e_fermi, sigma: float) -> to
         D = sandwich(perturbation_matrices(model, batch, resp, k, "overlap_blocks"))
         A = sandwich(A) - 0.5 * (H_kq @ D + D @ H_k)
     eye = torch.eye(H_k.shape[-1], dtype=H_k.dtype, device=H_k.device)
-    P_k = smeared_projector(H_k - e_fermi * eye, sigma)
-    P_kq = smeared_projector(H_kq - e_fermi * eye, sigma)
+    Hf_k, Hf_kq = (H_k.detach(), H_kq.detach()) if detach_fs else (H_k, H_kq)
+    P_k = smeared_projector(Hf_k - e_fermi * eye, sigma)
+    P_kq = smeared_projector(Hf_kq - e_fermi * eye, sigma)
     return ((P_kq @ A) * (A @ P_k).conj()).sum((-2, -1)).real
 
 
@@ -576,10 +581,13 @@ def lambda_estimate(
     generator: torch.Generator | None = None,
     modes=None,
     chunk: int = 64,
+    detach_fs: bool = False,
 ) -> dict:
     """
     lambda_{q nu} of one q of a structure (see epc_lambda), differentiable with respect to the
-    model, including through its self-consistent Fermi level and DOS.
+    model, including through its self-consistent Fermi level and DOS; with detach_fs, only
+    through the electron-phonon matrix (the Fermi surface - bands, E_F, N_F - is held fixed, to
+    be trained by the band loss).
 
     item: see lambda_item. modes: indices into its kept modes, to compute only those (V of
     them; default all it kept).
@@ -597,6 +605,8 @@ def lambda_estimate(
     tb = model.tb_parameters(batch)
     k_all = torch.as_tensor(monkhorst_pack(item["mesh"]), dtype=dt, device=dev)
     e = torch.cat([mesh_bands(model, batch, tb, k) for k in k_all.split(4 * chunk)])
+    if detach_fs:
+        e = e.detach()
     ef = differentiable_fermi_level(e, float(item["n_electrons"]), sigma)
     d = gaussian(e - ef, sigma)
     dos = d.sum(-1).mean()
@@ -614,7 +624,9 @@ def lambda_estimate(
         idx = torch.multinomial(p.cpu(), n_k, replacement=True, generator=generator).to(dev)
         k, wk = k_all[idx], 1.0 / (p[idx] * n_k * len(k_all))
     acc = sum(
-        (fermi_surface_sum(model, batch, tb, resp, kc, item["q"], ef, sigma) * wc).sum(-1)
+        (fermi_surface_sum(model, batch, tb, resp, kc, item["q"], ef, sigma, detach_fs) * wc).sum(
+            -1
+        )
         for kc, wc in zip(k.split(chunk), wk.split(chunk))
     )
     w = torch.as_tensor(w, dtype=dt, device=dev)

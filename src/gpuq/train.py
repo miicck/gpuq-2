@@ -297,6 +297,13 @@ def main():
         help="EPC loss: Huber on log(floor + lambda) of each group of degenerate modes",
     )
     p.add_argument(
+        "--epc-detach-fs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
+        "(bands, E_F, N_F) fixed for the band loss to train",
+    )
+    p.add_argument(
         "--epc-val",
         type=int,
         default=50,
@@ -386,7 +393,8 @@ def main():
         item = next(epc_iter)
         modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
         try:
-            lam = lambda_estimate(model, item, a.epc_k, epc_gen, modes)["lambda"]
+            out = lambda_estimate(model, item, a.epc_k, epc_gen, modes, detach_fs=a.epc_detach_fs)
+            lam = out["lambda"]
         except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
             return None
         loss = epc_loss(lam, item["lam_dft"][modes], groups, a.epc_floor)

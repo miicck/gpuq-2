@@ -170,9 +170,11 @@ band-trained model with a term every step, the band loss held and val_epc_loss d
 improve. Fitting a few items alone does work (their losses fall 2–100x in 60 steps). W and
 `--epc-every` are not tuned yet.
 
-The whole λ is differentiated: through ∂H/∂u (reverse-mode through the forward-mode passes),
-the eigenvectors, the DOS, and the self-consistent E_F (by its implicit derivative at a fixed
-electron count). The sum Σ_mn |g_mn|² δ(ε_m) δ(ε_n) is computed as Tr[A P_k A† P_k+q], with
+By default (`--epc-detach-fs`) the loss trains λ only through ∂H/∂u: the Fermi surface (the
+bands, E_F and N_F) is held fixed and left to the band loss, as gpuq does, since gradients through
+δ(ε − E_F) are large and noisy. With `--no-epc-detach-fs` the whole λ is differentiated: through
+∂H/∂u (reverse-mode through the forward-mode passes), the eigenvectors, the DOS, and the
+self-consistent E_F (by its implicit derivative at a fixed electron count). The sum Σ_mn |g_mn|² δ(ε_m) δ(ε_n) is computed as Tr[A P_k A† P_k+q], with
 smeared projectors P = Σ_n δ(ε_n − E_F)|n⟩⟨n|, whose gradient (divided differences of δ between
 bands) stays finite at degenerate bands, where eigenvector gradients diverge.
 

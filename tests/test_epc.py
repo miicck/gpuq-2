@@ -240,3 +240,23 @@ def test_lambda_estimate_gradient_matches_finite_difference(model):
         assert abs(fd) > 1e-4
         np.testing.assert_allclose(p.grad[idx].item(), fd, rtol=1e-4)
     model.zero_grad()
+
+
+def test_lambda_estimate_detached_fermi_surface(model):
+    q = np.array([1 / 3, 0.0, 0.5])
+    _, _, _, item = lambda_inputs(model, q)
+    p = model.bond_head[0].weight
+    grads = []
+    for detach in (False, True):
+        model.zero_grad()
+        out = lambda_estimate(model, item, detach_fs=detach)
+        out["lambda"].sum().backward()
+        grads.append(p.grad.clone())
+        if detach:
+            assert not out["dos"].requires_grad and not out["e_fermi"].requires_grad
+        else:
+            lam_full = out["lambda"].detach()
+    model.zero_grad()
+    np.testing.assert_allclose(out["lambda"].detach().numpy(), lam_full.numpy(), rtol=1e-10)
+    assert grads[1].abs().max() > 0  # still trains the electron-phonon matrix
+    assert not torch.allclose(grads[0], grads[1])  # but not the Fermi surface
