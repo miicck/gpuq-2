@@ -152,7 +152,10 @@ uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
 Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
 batch's. `--epc-ramp f` ramps W linearly up from 0 over the first fraction f of training (gpuq
 ramps over its first 1M structures). The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
-`--epc-smearing` (default 0.272 eV). The loss is on r = log(`--epc-floor` + λ) − log(floor +
+`--epc-smearing` (default 0.272 eV). The k mesh is each calculation's DFT grid (`--epc-mesh dft`, the
+default): the la2F grid its λ_qν are summed over, so the TB sum has the same discretisation as its
+target. `--epc-mesh spacing` uses one with at most `--epc-k-spacing` (default 0.2 Å⁻¹) between
+points instead, as `gpuq-epc` does for inference. The loss is on r = log(`--epc-floor` + λ) − log(floor +
 λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
 the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
 As in gpuq:
@@ -174,7 +177,7 @@ To keep each step cheap:
 - the Fermi-surface sum is over the whole mesh if it has at most `--epc-max-k` points (default
   32), else over that many drawn by their DOS at E_F and reweighted, so the estimate is unbiased
   (λ is; log λ is then biased low; `--epc-max-k 0` always sums the whole mesh, as gpuq does);
-- E_F and N_F come from the whole mesh (`--epc-k-spacing`, default 0.2 Å⁻¹);
+- E_F and N_F come from the whole mesh;
 - q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
 
 Items are drawn with probability proportional to their q's Brillouin-zone weight (from lambda.x,

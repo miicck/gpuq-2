@@ -19,7 +19,8 @@ from gpuq.orbitals import ElementBasis
 
 def prepare_epc(out_path: str, bands_path: str, max_atoms: int = 16) -> None:
     """One row per calculation: structure, q (fractional), their Brillouin-zone weights (null
-    where lambda.x's weights couldn't be matched to the q), frequencies (cm^-1), unit
+    where lambda.x's weights couldn't be matched to the q), the DFT k grid (null if not
+    recorded), frequencies (cm^-1), unit
     dynamical-matrix eigenvectors and lambda_{q nu} at every stored smearing (Ry)."""
     recs = load_records(bands_path, None, None, max_atoms, None)
     rows = [
@@ -31,6 +32,7 @@ def prepare_epc(out_path: str, bands_path: str, max_atoms: int = 16) -> None:
             "lattice": r["lattice"].ravel().tolist(),
             "q": r["q"].ravel().tolist(),
             "q_weights": None if r["weights"] is None else r["weights"].tolist(),
+            "k_grid": None if r["k_grid"] is None else list(r["k_grid"]),
             "freqs": r["freqs"].ravel().tolist(),
             "modes_re": r["modes"].real.astype(np.float32).ravel().tolist(),
             "modes_im": r["modes"].imag.astype(np.float32).ravel().tolist(),
@@ -58,8 +60,11 @@ class EpcDataset(torch.utils.data.Dataset):
     double-delta noise). A shuffled loader draws items with probability proportional to their
     q's Brillouin-zone weight (uniform over a calculation's q where it has none), so that each
     calculation is drawn equally often and its q as they count towards its lambda. Items are
-    epc.lambda_item's, restricted to the usable modes, plus "id",
-    "lam_dft" and "groups" (degenerate-mode labels) of those modes.
+    epc.lambda_item's, restricted to the usable modes, plus "id", "lam_dft" and "groups"
+    (degenerate-mode labels) of those modes. Their k mesh is the calculation's DFT grid
+    (mesh="dft"), so that the TB sum has the same discretisation as the DFT lambdas it's
+    compared to, or one with at most k_spacing between points (mesh="spacing", and where no
+    DFT grid was recorded).
     """
 
     def __init__(
@@ -69,6 +74,7 @@ class EpcDataset(torch.utils.data.Dataset):
         basis: ElementBasis,
         neighbors,
         smearing_ev: float = 0.02 * RY_EV,
+        mesh: str = "dft",
         k_spacing: float = 0.2,
         max_sc_atoms: int = 48,
         exclude_z: frozenset[int] | None = None,
@@ -90,6 +96,11 @@ class EpcDataset(torch.utils.data.Dataset):
         self.lam = _Ragged(df["lam"], np.float32)
         self.smearings = _Ragged(df["smearings"], np.float64)
         self.neighbors, self.k_spacing, self.smearing_ev = neighbors, k_spacing, smearing_ev
+        if mesh not in ("dft", "spacing"):
+            raise ValueError(f"unknown mesh {mesh!r}")
+        if mesh == "dft" and "k_grid" not in df.columns:
+            raise ValueError(f"{path} has no DFT k grids: rerun gpuq-prepare-epc")
+        self.k_grids = df["k_grid"].to_list() if mesh == "dft" else [None] * len(df)
         valence = basis.valence_table(100).numpy()
         q_weights = df["q_weights"].to_list() if "q_weights" in df.columns else [None] * len(df)
         self.items = []  # (calculation, q index, smearing index, sigma, n_electrons, usable)
@@ -119,6 +130,11 @@ class EpcDataset(torch.utils.data.Dataset):
             self.items = [self.items[i] for i in np.sort(pick)]
             self.weights = [self.weights[i] for i in np.sort(pick)]
 
+    def mesh(self, r: int) -> tuple[int, int, int]:
+        """Calculation r's TB k mesh: its DFT grid (mesh="dft", where recorded), else by spacing."""
+        grid = self.k_grids[r]
+        return tuple(grid) if grid is not None else k_mesh(self.lattice[r], self.k_spacing)
+
     def __len__(self) -> int:
         return len(self.items)
 
@@ -138,7 +154,7 @@ class EpcDataset(torch.utils.data.Dataset):
             q[iq],
             freqs,
             modes,
-            k_mesh(lattice, self.k_spacing),
+            self.mesh(r),
             sigma,
             n_el,
             self.neighbors,

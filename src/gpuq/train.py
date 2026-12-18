@@ -286,10 +286,17 @@ def main():
         help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
     )
     p.add_argument(
+        "--epc-mesh",
+        choices=["dft", "spacing"],
+        default="dft",
+        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
+        "summed over), or one by --epc-k-spacing",
+    )
+    p.add_argument(
         "--epc-k-spacing",
         type=float,
         default=0.2,
-        help="k-mesh spacing (1/Angstrom, 2 pi included) for the TB Fermi level and DOS",
+        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
     )
     p.add_argument(
         "--epc-max-sc-atoms",
@@ -428,6 +435,7 @@ def main():
             basis=model.element_basis,
             neighbors=cfg.neighbors,
             smearing_ev=a.epc_smearing,
+            mesh=a.epc_mesh,
             k_spacing=a.epc_k_spacing,
             max_sc_atoms=a.epc_max_sc_atoms,
             max_dft_lambda=a.epc_max_dft_lambda,

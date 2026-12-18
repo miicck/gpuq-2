@@ -4,13 +4,13 @@ import pytest
 import torch
 
 from gpuq.epc import RY_EV, lambda_estimate
-from gpuq.epc_compare import epc_record
+from gpuq.epc_compare import epc_record, k_mesh
 from gpuq.epc_data import EpcDataset, epc_loss, sample_groups, usable_modes
 from tests.test_epc_compare import synthetic_row
 from tests.test_model import make_model
 
 
-def write_epc(path, splits=("train", "val"), q_weights=True):
+def write_epc(path, splits=("train", "val"), q_weights=True, k_grids=True):
     rows = []
     for n, split in enumerate(splits):
         rec = epc_record({**synthetic_row(n)[0], "id": f"c{n}"})
@@ -23,6 +23,7 @@ def write_epc(path, splits=("train", "val"), q_weights=True):
                 "lattice": rec["lattice"].ravel().tolist(),
                 "q": rec["q"].ravel().tolist(),
                 **({"q_weights": rec["weights"].tolist()} if q_weights else {}),
+                **({"k_grid": list(rec["k_grid"])} if k_grids else {}),
                 "freqs": rec["freqs"].ravel().tolist(),
                 "modes_re": rec["modes"].real.ravel().tolist(),
                 "modes_im": rec["modes"].imag.ravel().tolist(),
@@ -47,6 +48,16 @@ def test_dataset_items(tmp_path, model):
     rec = epc_record({**synthetic_row(0)[0], "id": "c0"})
     assert len(ds) == 4  # every q of c0 (supercells of <= 8 atoms)
     item = ds[2]
+    assert item["mesh"] == rec["k_grid"] == (2, 2, 3)  # the DFT grid
+    spaced = EpcDataset(path, "train", mesh="spacing", **kw)[2]
+    assert spaced["mesh"] == k_mesh(rec["lattice"], 1.5) != rec["k_grid"]
+    write_epc(tmp_path / "no_grids.parquet", k_grids=False)
+    with pytest.raises(ValueError, match="no DFT k grids"):
+        EpcDataset(tmp_path / "no_grids.parquet", "train", **kw)
+    assert (
+        EpcDataset(tmp_path / "no_grids.parquet", "train", mesh="spacing", **kw)[2]["mesh"]
+        == spaced["mesh"]
+    )
     s = 3  # 0.02 Ry
     np.testing.assert_allclose(item["sigma"], 0.02 * RY_EV)
     np.testing.assert_allclose(item["q"], rec["q"][2])

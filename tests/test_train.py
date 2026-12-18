@@ -44,7 +44,15 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--seed", "3"],
         ["--overlap", "True", "--epc-weight", "1", "--epc-every", "1"],
         ["--epc-weight", "1", "--epc-every", "1", "--epc-groups", "0", "--epc-max-k", "0"]
-        + ["--epc-ramp", "0.5", "--no-epc-detach-fs", "--epc-robust", "huber"],
+        + [
+            "--epc-ramp",
+            "0.5",
+            "--no-epc-detach-fs",
+            "--epc-robust",
+            "huber",
+            "--epc-mesh",
+            "spacing",
+        ],
     ],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):

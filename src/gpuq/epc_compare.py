@@ -27,11 +27,25 @@ EPC_COLUMNS = [
     "lambda.x q weights",
     "smearing (smearing)",
     "lambda (smearing)",
+    "k grid x",
+    "k grid y",
+    "k grid z",
 ]
 
 
 def _wrap(x: np.ndarray) -> np.ndarray:
     return (x + 0.5) % 1.0 - 0.5
+
+
+def dft_k_grid(row: dict) -> tuple[int, int, int] | None:
+    """
+    The calculation's k grid (from its QE input's K_POINTS automatic, the la2F grid that the
+    DFT lambdas are summed over; shift dropped), or None if not recorded.
+    """
+    grid = [row.get(f"k grid {x}") for x in "xyz"]
+    if any(n is None or int(n) < 1 for n in grid):
+        return None
+    return tuple(int(n) for n in grid)
 
 
 def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
@@ -105,6 +119,7 @@ def epc_record(row: dict, tol: float = 1e-4) -> dict | None:
         "modes": modes,
         "lam": lam,
         "weights": weights,
+        "k_grid": dft_k_grid(row),
         "smearings": smear,
         "lambda_smearing": None if ls is None else np.asarray(ls, dtype=np.float64),
     }
