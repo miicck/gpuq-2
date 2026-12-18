@@ -577,7 +577,7 @@ def lambda_item(
 def lambda_estimate(
     model,
     item: dict,
-    n_k: int | None = None,
+    max_k: int | None = None,
     generator: torch.Generator | None = None,
     modes=None,
     chunk: int = 64,
@@ -592,10 +592,10 @@ def lambda_estimate(
     item: see lambda_item. modes: indices into its kept modes, to compute only those (V of
     them; default all it kept).
 
-    E_F and N_F come from the whole mesh. The Fermi-surface sum is over the whole mesh with
-    n_k=None, or else is an unbiased estimate from n_k mesh points drawn with probability
-    proportional to their DOS at E_F (plus a tenth of the mean, so every point can be drawn),
-    each weighted by 1 / (its probability x n_k).
+    E_F and N_F come from the whole mesh. The Fermi-surface sum is over the whole mesh if it
+    has at most max_k points (or max_k is None), or else is an unbiased estimate from max_k
+    mesh points drawn with probability proportional to their DOS at E_F (plus a tenth of the
+    mean, so every point can be drawn), each weighted by 1 / (its probability x max_k).
 
     Returns "lambda" (V,), "dos" and "e_fermi" (tensors).
     """
@@ -615,14 +615,14 @@ def lambda_estimate(
     if modes is not None:
         a, w = a[modes], w[modes]
     resp = response(model, item["sc"], item["q"], a, checkpoint=torch.is_grad_enabled())
-    if n_k is None:
+    if max_k is None or max_k >= len(k_all):
         k, wk = k_all, torch.full((len(k_all),), 1.0 / len(k_all), dtype=dt, device=dev)
     else:
         p = d.detach().sum(-1)
         p = p + 0.1 * p.mean() + 1e-12
         p = p / p.sum()
-        idx = torch.multinomial(p.cpu(), n_k, replacement=True, generator=generator).to(dev)
-        k, wk = k_all[idx], 1.0 / (p[idx] * n_k * len(k_all))
+        idx = torch.multinomial(p.cpu(), max_k, replacement=True, generator=generator).to(dev)
+        k, wk = k_all[idx], 1.0 / (p[idx] * max_k * len(k_all))
     acc = sum(
         (fermi_surface_sum(model, batch, tb, resp, kc, item["q"], ef, sigma, detach_fs) * wc).sum(
             -1

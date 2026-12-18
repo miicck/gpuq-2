@@ -80,7 +80,7 @@ def test_dataset_items(tmp_path, model):
     assert EpcDataset(tmp_path / "unweighted.parquet", "train", **kw).weights == [0.25] * 4
 
     dl = ds.loader(workers=0, seed=1)
-    out = lambda_estimate(model.float(), next(iter(dl)), n_k=4)
+    out = lambda_estimate(model.float(), next(iter(dl)), max_k=4)
     model.double()
     assert out["lambda"].shape == (6,) and torch.isfinite(out["lambda"]).all()
 

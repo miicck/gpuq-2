@@ -221,6 +221,17 @@ def test_lambda_estimate_sampled_is_unbiased(model):
     assert (draws.std(0) > 0).all()  # really sampled
 
 
+def test_lambda_estimate_whole_mesh_when_it_fits(model):
+    _, _, _, item = lambda_inputs(model, np.array([1 / 3, 0.0, 0.5]))  # 3 x 3 x 2 mesh
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        exact = lambda_estimate(model, item)["lambda"]
+        for max_k in (18, 100):  # no sampling: exactly the whole-mesh sum
+            same = lambda_estimate(model, item, max_k, g)["lambda"]
+            np.testing.assert_allclose(same.numpy(), exact.numpy(), rtol=1e-12)
+        assert not torch.allclose(lambda_estimate(model, item, 17, g)["lambda"], exact)
+
+
 def test_lambda_estimate_gradient_matches_finite_difference(model):
     q = np.array([1 / 3, 0.0, 0.5])
     _, _, _, item = lambda_inputs(model, q)

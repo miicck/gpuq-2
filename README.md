@@ -171,9 +171,9 @@ To keep each step cheap:
 
 - only `--epc-groups` random groups of modes (default 2; 0 for all) are computed, so the forward-mode
   passes for ∂H/∂u go along those modes only, vectorised and checkpointed;
-- the Fermi-surface sum uses `--epc-k` k-points (default 32), drawn by their DOS at E_F and
-  reweighted, so the estimate is unbiased (λ is; log λ is then biased low, and `--epc-k 0` sums
-  the whole mesh instead, as gpuq does);
+- the Fermi-surface sum is over the whole mesh if it has at most `--epc-max-k` points (default
+  32), else over that many drawn by their DOS at E_F and reweighted, so the estimate is unbiased
+  (λ is; log λ is then biased low; `--epc-max-k 0` always sums the whole mesh, as gpuq does);
 - E_F and N_F come from the whole mesh (`--epc-k-spacing`, default 0.2 Å⁻¹);
 - q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
 

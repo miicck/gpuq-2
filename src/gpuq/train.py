@@ -273,11 +273,11 @@ def main():
         "costs two forward-mode passes per mode)",
     )
     p.add_argument(
-        "--epc-k",
+        "--epc-max-k",
         type=int,
         default=32,
-        help="k-points per EPC term's Fermi-surface sum, drawn by their DOS at E_F (0: the "
-        "whole mesh, deterministic)",
+        help="most k-points in an EPC term's Fermi-surface sum: the whole mesh if it has no more, "
+        "else this many drawn by their DOS at E_F (0: always the whole mesh)",
     )
     p.add_argument(
         "--epc-smearing",
@@ -456,7 +456,7 @@ def main():
         modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
         try:
             out = lambda_estimate(
-                model, item, a.epc_k or None, epc_gen, modes, detach_fs=a.epc_detach_fs
+                model, item, a.epc_max_k or None, epc_gen, modes, detach_fs=a.epc_detach_fs
             )
             lam = out["lambda"]
         except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
