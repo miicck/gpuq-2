@@ -158,16 +158,19 @@ target. `--epc-mesh spacing` uses one with at most `--epc-k-spacing` (default 0.
 points instead, as `gpuq-epc` does for inference. The loss is on r = log(`--epc-floor` + λ) − log(floor +
 λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
 the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
-As in gpuq:
+Each r costs a Huber loss, quadratic up to `--epc-robust-scale` (default 1) and linear beyond.
+Options and defaults taken from gpuq:
 
-- each r costs a Cauchy loss, s²/2 · log(1 + (r/s)²) with s = `--epc-robust-scale` (default
-  0.5), whose gradient falls off for the worst-fit items (`--epc-robust huber` for a Huber loss);
-- the summed λ of the term's groups adds one more such term, times `--epc-total-weight`
-  (default 1);
-- groups of degenerate modes with a DFT λ below 0 or above `--epc-max-dft-lambda` (default 10)
+- `--epc-robust cauchy`: s²/2 · log(1 + (r/s)²) instead, with s = `--epc-robust-scale` (gpuq
+  uses 0.5), whose gradient falls off for the worst-fit items. Off by default: in a 5-epoch run
+  with it (and the Fermi surface held fixed, and the summed-λ term), the TB λs came out higher
+  (mean 0.87 against DFT's 0.75 and 0.80 without), and λ and Tc were no better;
+- `--epc-total-weight w` (default 0) adds w × the loss of the summed λ of the term's groups, which
+  is the q-point's total λ only with `--epc-groups 0`;
+- by default, groups of degenerate modes with a DFT λ below 0 or above `--epc-max-dft-lambda` (default 10)
   are left out: 695 of the 5.1M modes above 20 cm⁻¹ at 0.02 Ry exceed 10
   (up to 940, two thirds of them at Γ), which is double-delta noise;
-- TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
+- by default, TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
   `--epc-unphysical-weight` (default 0.3) times their excess, whatever the target.
 
 To keep each step cheap:
@@ -186,7 +189,7 @@ calculation is drawn equally often and its q as they count towards its λ, as in
 `--no-epc-q-weighted` draws (calculation, q) items uniformly, which over-represents high-symmetry
 q and calculations with many q.
 
-This costs about 0.26 s per term on an RTX 5090 (3 GiB peak; about the same without
+This costs about 0.26 s per term on an RTX 5090 (3 GiB peak; about the same with
 `--epc-detach-fs`), against about 0.08 s for a band step of 32 structures, on DFT grids and spacing
 meshes alike. Validation over 50 items takes about 26 s on DFT grids (20 s by spacing). Before
 the gpuq changes above, a term's gradient norm is typically 2–50, well above the band loss's and `--clip`
@@ -195,9 +198,10 @@ band-trained model with a term every step, the band loss held and val_epc_loss d
 improve. Fitting a few items alone does work (their losses fall 2–100x in 60 steps). W and
 `--epc-every` are not tuned yet.
 
-By default (`--epc-detach-fs`) the loss trains λ only through ∂H/∂u: the Fermi surface (the
-bands, E_F and N_F) is held fixed and left to the band loss, as gpuq does, since gradients through
-δ(ε − E_F) are large and noisy. With `--no-epc-detach-fs` the whole λ is differentiated: through
+With `--epc-detach-fs` the loss trains λ only through ∂H/∂u: the Fermi surface (the bands, E_F
+and N_F) is held fixed and left to the band loss, as gpuq does, since gradients through
+δ(ε − E_F) can be large and noisy. By default the whole λ is differentiated, as in `runs/epc-50ep`:
+through
 ∂H/∂u (reverse-mode through the forward-mode passes), the eigenvectors, the DOS, and the
 self-consistent E_F (by its implicit derivative at a fixed electron count). The sum Σ_mn |g_mn|² δ(ε_m) δ(ε_n) is computed as Tr[A P_k A† P_k+q], with
 smeared projectors P = Σ_n δ(ε_n − E_F)|n⟩⟨n|, whose gradient (divided differences of δ between

@@ -47,9 +47,11 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         + [
             "--epc-ramp",
             "0.5",
-            "--no-epc-detach-fs",
+            "--epc-detach-fs",
             "--epc-robust",
-            "huber",
+            "cauchy",
+            "--epc-total-weight",
+            "1",
             "--epc-mesh",
             "spacing",
         ],

@@ -326,21 +326,22 @@ def main():
     p.add_argument(
         "--epc-robust",
         choices=["cauchy", "huber"],
-        default="cauchy",
-        help="EPC loss per group: Cauchy (gradient falls off beyond --epc-robust-scale) or Huber "
-        "(constant beyond it)",
+        default="huber",
+        help="EPC loss per group: Huber (gradient constant beyond --epc-robust-scale) or Cauchy "
+        "(gradient falls off beyond it; gpuq uses scale 0.5)",
     )
     p.add_argument(
         "--epc-robust-scale",
         type=float,
-        default=0.5,
+        default=1.0,
         help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
     )
     p.add_argument(
         "--epc-total-weight",
         type=float,
-        default=1.0,
-        help="EPC loss: weight of the term on the summed lambda of the term's groups",
+        default=0.0,
+        help="EPC loss: weight of the term on the summed lambda of the term's groups (the q's "
+        "total lambda only with --epc-groups 0)",
     )
     p.add_argument(
         "--epc-max-lambda",
@@ -357,7 +358,7 @@ def main():
     p.add_argument(
         "--epc-detach-fs",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
         "(bands, E_F, N_F) fixed for the band loss to train",
     )

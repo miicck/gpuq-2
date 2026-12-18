@@ -111,6 +111,9 @@ def test_epc_loss_compares_degenerate_groups():
     assert tb.grad[0] == tb.grad[1] > 0
 
 
+CAUCHY = dict(robust="cauchy", scale=0.5)
+
+
 def test_epc_loss_cauchy_total_and_unphysical():
     tb = torch.tensor([0.1, 0.3, 0.2], dtype=torch.float64)
     groups, dft = np.array([0, 0, 1]), [0.2, 0.0, 0.1]
@@ -118,16 +121,17 @@ def test_epc_loss_cauchy_total_and_unphysical():
     rt = np.log(0.61 / 0.31)
     cauchy = lambda x: 0.125 * np.log1p((x / 0.5) ** 2)  # noqa: E731
     np.testing.assert_allclose(
-        float(epc_loss(tb, dft, groups, total_weight=0.0)), np.mean(cauchy(r))
+        float(epc_loss(tb, dft, groups, **CAUCHY, total_weight=0.0)), np.mean(cauchy(r))
     )
     np.testing.assert_allclose(
-        float(epc_loss(tb, dft, groups, total_weight=2.0)), np.mean(cauchy(r)) + 2 * cauchy(rt)
+        float(epc_loss(tb, dft, groups, **CAUCHY, total_weight=2.0)),
+        np.mean(cauchy(r)) + 2 * cauchy(rt),
     )
     # the Cauchy loss's gradient falls off for large errors, Huber's doesn't
     far = torch.tensor([100.0], dtype=torch.float64, requires_grad=True)
     near = torch.tensor([1.0], dtype=torch.float64, requires_grad=True)
     for x in (far, near):
-        epc_loss(x, [0.5], [0], total_weight=0.0, unphysical_weight=0.0).backward()
+        epc_loss(x, [0.5], [0], **CAUCHY, unphysical_weight=0.0).backward()
     assert far.grad < near.grad
     # groups above max_lambda are penalised by their excess, whatever the target
     big = torch.tensor([5.0, 1.0], dtype=torch.float64)

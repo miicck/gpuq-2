@@ -216,9 +216,9 @@ def epc_loss(
     lam_dft,
     groups,
     floor: float = 0.01,
-    robust: str = "cauchy",
-    scale: float = 0.5,
-    total_weight: float = 1.0,
+    robust: str = "huber",
+    scale: float = 1.0,
+    total_weight: float = 0.0,
     max_lambda: float = 3.0,
     unphysical_weight: float = 0.3,
 ) -> torch.Tensor:
