@@ -186,8 +186,8 @@ calculation is drawn equally often and its q as they count towards its λ, as in
 `--no-epc-q-weighted` draws (calculation, q) items uniformly, which over-represents high-symmetry
 q and calculations with many q.
 
-This costs about 0.26 s per term on an RTX 5090 (3 GiB peak; 0.65 s before the Fermi surface was
-held fixed), against about 0.08 s for a band step of 32 structures, on DFT grids and spacing
+This costs about 0.26 s per term on an RTX 5090 (3 GiB peak; about the same without
+`--epc-detach-fs`), against about 0.08 s for a band step of 32 structures, on DFT grids and spacing
 meshes alike. Validation over 50 items takes about 26 s on DFT grids (20 s by spacing). Before
 the gpuq changes above, a term's gradient norm is typically 2–50, well above the band loss's and `--clip`
 (1), so with W = 1 a step with an EPC term is mostly that term's. In a 10-minute fine-tune of a
