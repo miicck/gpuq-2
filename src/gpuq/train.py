@@ -260,17 +260,24 @@ def main():
     p.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
     p.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
     p.add_argument(
+        "--epc-ramp",
+        type=float,
+        default=0.0,
+        help="ramp the EPC weight linearly up from 0 over this fraction of training (0: off)",
+    )
+    p.add_argument(
         "--epc-groups",
         type=int,
         default=2,
-        help="groups of degenerate modes per EPC term (a random subset; each costs two "
-        "forward-mode passes per mode)",
+        help="groups of degenerate modes per EPC term (a random subset, or 0 for all; each "
+        "costs two forward-mode passes per mode)",
     )
     p.add_argument(
         "--epc-k",
         type=int,
         default=32,
-        help="k-points per EPC term's Fermi-surface sum, drawn by their DOS at E_F",
+        help="k-points per EPC term's Fermi-surface sum, drawn by their DOS at E_F (0: the "
+        "whole mesh, deterministic)",
     )
     p.add_argument(
         "--epc-smearing",
@@ -440,7 +447,9 @@ def main():
         item = next(epc_iter)
         modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
         try:
-            out = lambda_estimate(model, item, a.epc_k, epc_gen, modes, detach_fs=a.epc_detach_fs)
+            out = lambda_estimate(
+                model, item, a.epc_k or None, epc_gen, modes, detach_fs=a.epc_detach_fs
+            )
             lam = out["lambda"]
         except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
             return None
@@ -465,6 +474,10 @@ def main():
     if deadline is not None:
         print(f"Training until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")
     final_val_time = 0.0  # estimate of the final full validation, scaled from the subset
+
+    def epc_weight() -> float:
+        """--epc-weight, ramped up linearly over the first --epc-ramp of training."""
+        return a.epc_weight * (min(1.0, progress() / a.epc_ramp) if a.epc_ramp > 0 else 1.0)
 
     def progress() -> float:
         """Fraction of training done: by steps, or by wall-clock time with --until."""
@@ -537,7 +550,7 @@ def main():
                 if epc_on and step % a.epc_every == 0:
                     epc = epc_term()
                     if epc is not None:
-                        out["loss"] = out["loss"] + a.epc_weight * epc
+                        out["loss"] = out["loss"] + epc_weight() * epc
                         out["epc_loss"] = epc.detach()
             except torch.linalg.LinAlgError:
                 n_skipped += 1

@@ -150,7 +150,8 @@ uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
 ```
 
 Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
-batch's. The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
+batch's. `--epc-ramp f` ramps W linearly up from 0 over the first fraction f of training (gpuq
+ramps over its first 1M structures). The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
 `--epc-smearing` (default 0.272 eV). The loss is on r = log(`--epc-floor` + λ) − log(floor +
 λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
 the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
@@ -161,17 +162,18 @@ As in gpuq:
 - the summed λ of the term's groups adds one more such term, times `--epc-total-weight`
   (default 1);
 - groups of degenerate modes with a DFT λ below 0 or above `--epc-max-dft-lambda` (default 10)
-  are left out: 695 of the 5.1M modes above 20 cm⁻¹ at 0.02 Ry exceed 10 (up to 940, two thirds of them at Γ), which
-  is double-delta noise;
+  are left out: 695 of the 5.1M modes above 20 cm⁻¹ at 0.02 Ry exceed 10
+  (up to 940, two thirds of them at Γ), which is double-delta noise;
 - TB group λs above `--epc-max-lambda` (default 3; DFT's reach about 1.5) cost
   `--epc-unphysical-weight` (default 0.3) times their excess, whatever the target.
 
 To keep each step cheap:
 
-- only `--epc-groups` random groups of modes (default 2) are computed, so the forward-mode
+- only `--epc-groups` random groups of modes (default 2; 0 for all) are computed, so the forward-mode
   passes for ∂H/∂u go along those modes only, vectorised and checkpointed;
 - the Fermi-surface sum uses `--epc-k` k-points (default 32), drawn by their DOS at E_F and
-  reweighted, so the estimate is unbiased;
+  reweighted, so the estimate is unbiased (λ is; log λ is then biased low, and `--epc-k 0` sums
+  the whole mesh instead, as gpuq does);
 - E_F and N_F come from the whole mesh (`--epc-k-spacing`, default 0.2 Å⁻¹);
 - q-points whose supercell has more than `--epc-max-sc-atoms` atoms (default 48) are left out.
 

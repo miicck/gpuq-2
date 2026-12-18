@@ -43,6 +43,8 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--loss", "band", "--band-offset", "search"],
         ["--seed", "3"],
         ["--overlap", "True", "--epc-weight", "1", "--epc-every", "1"],
+        ["--epc-weight", "1", "--epc-every", "1", "--epc-groups", "0", "--epc-k", "0"]
+        + ["--epc-ramp", "0.5", "--no-epc-detach-fs", "--epc-robust", "huber"],
     ],
 )
 def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
@@ -53,8 +55,8 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     write_tiny_dataset(data)
     if "--epc-weight" in extra:
         write_epc(tmp_path / "epc.parquet")
-        extra = extra + ["--epc-data", str(tmp_path / "epc.parquet"), "--epc-k-spacing", "1.5"]
-        extra += ["--epc-val", "2", "--epc-k", "4"]
+        epc = ["--epc-data", str(tmp_path / "epc.parquet"), "--epc-k-spacing", "1.5"]
+        extra = epc + ["--epc-val", "2", "--epc-k", "4"] + extra  # later flags win
     out = tmp_path / "run"
     monkeypatch.setattr(
         sys,

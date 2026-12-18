@@ -5,7 +5,7 @@ import torch
 
 from gpuq.epc import RY_EV, lambda_estimate
 from gpuq.epc_compare import epc_record
-from gpuq.epc_data import EpcDataset, epc_loss, usable_modes
+from gpuq.epc_data import EpcDataset, epc_loss, sample_groups, usable_modes
 from tests.test_epc_compare import synthetic_row
 from tests.test_model import make_model
 
@@ -115,3 +115,12 @@ def test_usable_modes_drops_whole_degenerate_groups():
     freqs = np.array([100.0, 100.5, 200.0, 300.0, 300.2])
     lam = np.array([0.1, 12.0, 0.2, -0.1, 0.3])
     assert usable_modes(lam, freqs, 10.0).tolist() == [False, False, True, False, False]
+
+
+def test_sample_groups():
+    groups = np.array([0, 0, 1, 2, 2])
+    rng = np.random.default_rng(0)
+    modes, labels = sample_groups(groups, 0, rng)  # all
+    assert modes.tolist() == [0, 1, 2, 3, 4] and labels.tolist() == [0, 0, 1, 2, 2]
+    modes, labels = sample_groups(groups, 1, rng)
+    assert len(set(groups[modes])) == 1 and (labels == 0).all()

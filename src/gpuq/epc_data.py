@@ -223,10 +223,13 @@ def epc_loss(
 
 def sample_groups(groups, n: int, rng: np.random.Generator):
     """
-    Up to n random groups of degenerate modes: (indices of their modes, their group labels
-    renumbered from 0), for a loss on just those (epc_loss is a mean over groups).
+    Up to n random groups of degenerate modes (all of them for n <= 0): (indices of their
+    modes, their group labels renumbered from 0), for a loss on just those (epc_loss is a mean
+    over groups).
     """
     groups = np.asarray(groups)
+    if n <= 0:
+        return np.arange(len(groups)), np.unique(groups, return_inverse=True)[1]
     pick = rng.choice(groups.max() + 1, min(n, groups.max() + 1), replace=False)
     modes = np.flatnonzero(np.isin(groups, pick))
     return modes, np.unique(groups[modes], return_inverse=True)[1]
