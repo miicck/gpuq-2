@@ -231,3 +231,12 @@ def test_append_continues_the_run_as_one_history(tmp_path, monkeypatch):
     assert torch.load(out / "last.pt", weights_only=False)["step"] == 2 * last_step
     best = min(float(r["val_loss"]) for r in rows)
     assert abs(torch.load(out / "best.pt", weights_only=False)["val"]["loss"] - best) < 1e-4
+
+
+def test_every_option_is_in_a_named_group():
+    from gpuq.train import build_parser
+
+    p = build_parser()
+    named = [g for g in p._action_groups if g.title not in ("options", "positional arguments")]
+    grouped = {a.dest for g in named for a in g._group_actions}
+    assert {a.dest for a in p._actions} - grouped == {"help"}

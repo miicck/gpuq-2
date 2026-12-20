@@ -178,215 +178,233 @@ def evaluate_epc(model, ds, loss_args: dict) -> float:
     return float(np.mean(losses)) if losses else float("nan")
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data", default="data/bands.parquet")
-    p.add_argument("--out", default="runs/default")
-    p.add_argument("--limit", type=int, default=None, help="use only this many train structures")
-    p.add_argument(
+
+    g = p.add_argument_group("data")
+    g.add_argument("--data", default="data/bands.parquet")
+    g.add_argument("--limit", type=int, default=None, help="use only this many train structures")
+    g.add_argument(
         "--max-k",
         type=int,
         default=128,
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
     )
-    p.add_argument(
+    g.add_argument(
         "--exclude-f-block",
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
     )
-    p.add_argument("--epochs", type=float, default=50.0)
-    p.add_argument(
-        "--until",
-        default=None,
-        help="train until this wall-clock deadline instead of for --epochs: HH:MM (next "
-        "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
-        "time, and the final full validation is budgeted to finish by the deadline.",
-    )
-    p.add_argument("--batch-size", type=int, default=32, help="structures per batch")
-    p.add_argument("--lr", type=float, default=5e-4)
-    p.add_argument("--weight-decay", type=float, default=1e-5)
-    p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
-    p.add_argument(
-        "--val-structures",
-        type=int,
-        default=2000,
-        help="fixed random subset of val used for periodic validation (full val at the end)",
-    )
-    p.add_argument("--e-lo", type=float, default=-8.0)
-    p.add_argument("--e-hi", type=float, default=4.0)
-    p.add_argument("--fermi-weight", type=float, default=4.0)
-    p.add_argument(
-        "--loss",
-        choices=["w1", "band"],
-        default="band",
-        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
-    )
-    p.add_argument(
-        "--huber-delta",
-        type=float,
-        default=1.0,
-        help="--loss band: error (eV) above which the per-band loss grows linearly",
-    )
-    p.add_argument(
-        "--band-taper",
-        type=float,
-        default=1.0,
-        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
-        "distance d (eV) from it (0: ignore them)",
-    )
-    p.add_argument(
-        "--band-offset",
-        choices=["count", "search"],
-        default="count",
-        help="band matching (loss and metric): TB/DFT band offset from the electron count where "
-        "known (count), or always the best-fitting offset (search)",
-    )
-    p.add_argument(
-        "--overlap-penalty",
-        type=float,
-        default=10.0,
-        help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
-    )
-    p.add_argument(
-        "--epc-weight",
-        type=float,
-        default=0.0,
-        help="weight of the electron-phonon coupling loss (0: bands only). Every --epc-every "
-        "steps, one (calculation, q) of --epc-data adds epc-weight x its loss on lambda_qnu",
-    )
-    p.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
-    p.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
-    p.add_argument(
-        "--epc-ramp",
-        type=float,
-        default=0.0,
-        help="ramp the EPC weight linearly up from 0 over this fraction of training (0: off)",
-    )
-    p.add_argument(
-        "--epc-groups",
-        type=int,
-        default=2,
-        help="groups of degenerate modes per EPC term (a random subset, or 0 for all; each "
-        "costs two forward-mode passes per mode)",
-    )
-    p.add_argument(
-        "--epc-max-k",
-        type=int,
-        default=32,
-        help="most k-points in an EPC term's Fermi-surface sum: the whole mesh if it has no more, "
-        "else this many drawn by their DOS at E_F (0: always the whole mesh)",
-    )
-    p.add_argument(
-        "--epc-smearing",
-        type=float,
-        default=0.272,
-        help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
-    )
-    p.add_argument(
-        "--epc-mesh",
-        choices=["dft", "spacing"],
-        default="dft",
-        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
-        "summed over), or one by --epc-k-spacing",
-    )
-    p.add_argument(
-        "--epc-k-spacing",
-        type=float,
-        default=0.2,
-        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
-    )
-    p.add_argument(
-        "--epc-max-sc-atoms",
-        type=int,
-        default=48,
-        help="leave out q-points whose commensurate supercell has more atoms",
-    )
-    p.add_argument(
-        "--epc-q-weighted",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="draw EPC items by their q's Brillouin-zone weight (else uniformly over items)",
-    )
-    p.add_argument(
-        "--epc-max-dft-lambda",
-        type=float,
-        default=10.0,
-        help="leave out groups of degenerate modes with a DFT lambda above this or below 0 "
-        "(double-delta noise)",
-    )
-    p.add_argument(
-        "--epc-floor",
-        type=float,
-        default=0.01,
-        help="EPC loss: on log(floor + lambda) of each group of degenerate modes",
-    )
-    p.add_argument(
-        "--epc-robust",
-        choices=["cauchy", "huber"],
-        default="huber",
-        help="EPC loss per group: Huber (gradient constant beyond --epc-robust-scale) or Cauchy "
-        "(gradient falls off beyond it; gpuq uses scale 0.5)",
-    )
-    p.add_argument(
-        "--epc-robust-scale",
-        type=float,
-        default=1.0,
-        help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
-    )
-    p.add_argument(
-        "--epc-total-weight",
-        type=float,
-        default=0.0,
-        help="EPC loss: weight of the term on the summed lambda of the term's groups (the q's "
-        "total lambda only with --epc-groups 0)",
-    )
-    p.add_argument(
-        "--epc-max-lambda",
-        type=float,
-        default=3.0,
-        help="TB lambdas of a group above this are penalised (DFT's reach ~1.5)",
-    )
-    p.add_argument(
-        "--epc-unphysical-weight",
-        type=float,
-        default=0.3,
-        help="weight of the penalty on TB lambdas above --epc-max-lambda (0: off)",
-    )
-    p.add_argument(
-        "--epc-detach-fs",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
-        "(bands, E_F, N_F) fixed for the band loss to train",
-    )
-    p.add_argument(
-        "--epc-val",
-        type=int,
-        default=50,
-        help="validation (calculation, q) items for val_epc_loss (whole mesh, every mode)",
-    )
-    p.add_argument(
+    g.add_argument("--workers", type=int, default=8)
+
+    g = p.add_argument_group("output and checkpoints")
+    g.add_argument("--out", default="runs/default")
+    g.add_argument(
         "--resume",
         default=None,
         help="checkpoint to initialise from (weights only: the optimiser and the warm-up + cosine "
         "schedule start afresh, i.e. a warm restart)",
     )
-    p.add_argument(
+    g.add_argument(
         "--append",
         action="store_true",
         help="continue the run in --out: a warm restart from its last.pt (or --resume), with "
         "log.csv and batches.csv appended to and step/epoch/time carried on, so the run's "
         "history stays one continuous curve; best.pt is replaced only by a better val loss",
     )
-    p.add_argument(
+
+    g = p.add_argument_group("optimisation and schedule")
+    g.add_argument("--epochs", type=float, default=50.0)
+    g.add_argument(
+        "--until",
+        default=None,
+        help="train until this wall-clock deadline instead of for --epochs: HH:MM (next "
+        "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
+        "time, and the final full validation is budgeted to finish by the deadline.",
+    )
+    g.add_argument("--batch-size", type=int, default=32, help="structures per batch")
+    g.add_argument("--lr", type=float, default=5e-4)
+    g.add_argument("--weight-decay", type=float, default=1e-5)
+    g.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
+    g.add_argument("--clip", type=float, default=1.0)
+    g.add_argument(
         "--seed", type=int, default=0, help="seed for initialisation and the training batch order"
     )
+
+    g = p.add_argument_group("validation")
+    g.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
+    g.add_argument(
+        "--val-structures",
+        type=int,
+        default=2000,
+        help="fixed random subset of val used for periodic validation (full val at the end)",
+    )
+
+    g = p.add_argument_group("band loss")
+    g.add_argument("--e-lo", type=float, default=-8.0)
+    g.add_argument("--e-hi", type=float, default=4.0)
+    g.add_argument("--fermi-weight", type=float, default=4.0)
+    g.add_argument(
+        "--loss",
+        choices=["w1", "band"],
+        default="band",
+        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
+    )
+    g.add_argument(
+        "--huber-delta",
+        type=float,
+        default=1.0,
+        help="--loss band: error (eV) above which the per-band loss grows linearly",
+    )
+    g.add_argument(
+        "--band-taper",
+        type=float,
+        default=1.0,
+        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
+        "distance d (eV) from it (0: ignore them)",
+    )
+    g.add_argument(
+        "--band-offset",
+        choices=["count", "search"],
+        default="count",
+        help="band matching (loss and metric): TB/DFT band offset from the electron count where "
+        "known (count), or always the best-fitting offset (search)",
+    )
+    g.add_argument(
+        "--overlap-penalty",
+        type=float,
+        default=10.0,
+        help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
+    )
+
+    g = p.add_argument_group("electron-phonon coupling (EPC) loss")
+    g.add_argument(
+        "--epc-weight",
+        type=float,
+        default=0.0,
+        help="weight of the electron-phonon coupling loss (0: bands only). Every --epc-every "
+        "steps, one (calculation, q) of --epc-data adds epc-weight x its loss on lambda_qnu",
+    )
+    g.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
+    g.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
+    g.add_argument(
+        "--epc-ramp",
+        type=float,
+        default=0.0,
+        help="ramp the EPC weight linearly up from 0 over this fraction of training (0: off)",
+    )
+    g.add_argument(
+        "--epc-groups",
+        type=int,
+        default=2,
+        help="groups of degenerate modes per EPC term (a random subset, or 0 for all; each "
+        "costs two forward-mode passes per mode)",
+    )
+    g.add_argument(
+        "--epc-max-k",
+        type=int,
+        default=32,
+        help="most k-points in an EPC term's Fermi-surface sum: the whole mesh if it has no more, "
+        "else this many drawn by their DOS at E_F (0: always the whole mesh)",
+    )
+    g.add_argument(
+        "--epc-smearing",
+        type=float,
+        default=0.272,
+        help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
+    )
+    g.add_argument(
+        "--epc-mesh",
+        choices=["dft", "spacing"],
+        default="dft",
+        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
+        "summed over), or one by --epc-k-spacing",
+    )
+    g.add_argument(
+        "--epc-k-spacing",
+        type=float,
+        default=0.2,
+        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
+    )
+    g.add_argument(
+        "--epc-max-sc-atoms",
+        type=int,
+        default=48,
+        help="leave out q-points whose commensurate supercell has more atoms",
+    )
+    g.add_argument(
+        "--epc-q-weighted",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="draw EPC items by their q's Brillouin-zone weight (else uniformly over items)",
+    )
+    g.add_argument(
+        "--epc-max-dft-lambda",
+        type=float,
+        default=10.0,
+        help="leave out groups of degenerate modes with a DFT lambda above this or below 0 "
+        "(double-delta noise)",
+    )
+    g.add_argument(
+        "--epc-floor",
+        type=float,
+        default=0.01,
+        help="EPC loss: on log(floor + lambda) of each group of degenerate modes",
+    )
+    g.add_argument(
+        "--epc-robust",
+        choices=["cauchy", "huber"],
+        default="huber",
+        help="EPC loss per group: Huber (gradient constant beyond --epc-robust-scale) or Cauchy "
+        "(gradient falls off beyond it; gpuq uses scale 0.5)",
+    )
+    g.add_argument(
+        "--epc-robust-scale",
+        type=float,
+        default=1.0,
+        help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
+    )
+    g.add_argument(
+        "--epc-total-weight",
+        type=float,
+        default=0.0,
+        help="EPC loss: weight of the term on the summed lambda of the term's groups (the q's "
+        "total lambda only with --epc-groups 0)",
+    )
+    g.add_argument(
+        "--epc-max-lambda",
+        type=float,
+        default=3.0,
+        help="TB lambdas of a group above this are penalised (DFT's reach ~1.5)",
+    )
+    g.add_argument(
+        "--epc-unphysical-weight",
+        type=float,
+        default=0.3,
+        help="weight of the penalty on TB lambdas above --epc-max-lambda (0: off)",
+    )
+    g.add_argument(
+        "--epc-detach-fs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
+        "(bands, E_F, N_F) fixed for the band loss to train",
+    )
+    g.add_argument(
+        "--epc-val",
+        type=int,
+        default=50,
+        help="validation (calculation, q) items for val_epc_loss (whole mesh, every mode)",
+    )
+
+    g = p.add_argument_group("model (ignored with --resume / --append: the checkpoint's is used)")
     for f, v in ModelConfig().to_dict().items():
-        p.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
-    a = p.parse_args()
+        g.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
+    return p
+
+
+def main():
+    a = build_parser().parse_args()
 
     torch.manual_seed(a.seed)
     device = setup_device()
