@@ -79,6 +79,7 @@ def test_mg2rhh6_semicore_is_eleven_bands():
 
 def test_element_basis_lists_unsupported_elements():
     from ase.data import atomic_numbers as Z
+
     from gpuq.orbitals import ElementBasis
 
     # auto: the f-block bar La, Ac and Th (no f electrons in their valence)
