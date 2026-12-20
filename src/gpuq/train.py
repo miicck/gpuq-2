@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
-from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
+from gpuq.loss import BandMatchedLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
 
 BATCH_LOG = "batches.csv"
@@ -302,22 +302,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="extra weight on states near E_F: 1 + this x a Gaussian of width 1 eV",
     )
     g.add_argument(
-        "--loss",
-        choices=["w1", "band"],
-        default="band",
-        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
-    )
-    g.add_argument(
         "--huber-delta",
         type=float,
         default=1.0,
-        help="--loss band: error (eV) above which the per-band loss grows linearly",
+        help="error (eV) above which the per-band loss grows linearly",
     )
     g.add_argument(
         "--band-taper",
         type=float,
         default=1.0,
-        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
+        help="matched pairs outside the window are weighted exp(-(d/taper)^2) at "
         "distance d (eV) from it (0: ignore them)",
     )
     g.add_argument(
@@ -460,18 +454,14 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def make_loss_fn(args, device) -> BandMatchedLoss | WindowedBandLoss:
-    if args.loss == "band":
-        loss_fn = BandMatchedLoss(
-            args.e_lo,
-            args.e_hi,
-            fermi_weight=args.fermi_weight,
-            huber_delta=args.huber_delta,
-            taper=args.band_taper,
-        )
-    else:
-        loss_fn = WindowedBandLoss(args.e_lo, args.e_hi, fermi_weight=args.fermi_weight)
-    return loss_fn.to(device)
+def make_loss_fn(args, device) -> BandMatchedLoss:
+    return BandMatchedLoss(
+        args.e_lo,
+        args.e_hi,
+        fermi_weight=args.fermi_weight,
+        huber_delta=args.huber_delta,
+        taper=args.band_taper,
+    ).to(device)
 
 
 class EpcTraining:

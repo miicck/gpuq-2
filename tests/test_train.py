@@ -38,9 +38,8 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--exclude-f-block"],
         ["--overlap", "True"],
         ["--until", "+4s"],
-        ["--loss", "w1"],
-        ["--loss", "band", "--band-taper", "0"],
-        ["--loss", "band", "--band-offset", "search"],
+        ["--band-taper", "0"],
+        ["--band-offset", "search"],
         ["--seed", "3"],
         ["--overlap", "True", "--epc-weight", "1", "--epc-every", "1"],
         ["--epc-weight", "1", "--epc-every", "1", "--epc-groups", "0", "--epc-max-k", "0"]
