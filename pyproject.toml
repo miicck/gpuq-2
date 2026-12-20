@@ -29,6 +29,7 @@ gpuq-train = "gpuq.train:main"
 gpuq-eval = "gpuq.evaluate:main"
 gpuq-plot-training = "gpuq.plot_training:main"
 gpuq-epc = "gpuq.epc_compare:main"
+gpuq-epc-score = "gpuq.epc_score:main"
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
