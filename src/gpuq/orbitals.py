@@ -140,6 +140,28 @@ class Basis:
         assert p == self.n_bond_params
         return torch.tensor(pos, dtype=torch.long), torch.tensor(idx, dtype=torch.long)
 
+    def orbital_rotations(self, R: torch.Tensor) -> torch.Tensor:
+        """
+        Block-diagonal real-orbital rotation matrices D(R) (E, n_orb, n_orb), such that the
+        lab-frame orbitals are phi_lab = D(R) phi_rotated.
+        """
+        E, no = R.shape[0], self.n_orb
+        Dd = None
+        if 2 in self.ls:
+            T = D_TENSORS.to(R)
+            # (R^T T_mu R)_ij, then project onto T_a
+            M = torch.einsum("eki,mkl,elj->emij", R, T, R)
+            Dd = torch.einsum("emij,aij->ema", M, T)
+        # assembled out of place (rows of blocks), so it can be vmapped
+        rows = []
+        for off, l in zip(self.shell_offsets, self.ls):
+            block = {0: R.new_ones(E, 1, 1), 1: R, 2: Dd}[l]
+            n = block.shape[-1]
+            rows.append(
+                torch.cat([R.new_zeros(E, n, off), block, R.new_zeros(E, n, no - off - n)], dim=-1)
+            )
+        return torch.cat(rows, dim=1)
+
 
 def bond_rotations(d_hat: torch.Tensor) -> torch.Tensor:
     """Proper rotations R (E, 3, 3) with R @ e_z = d_hat, for unit vectors d_hat (E, 3)."""
@@ -150,29 +172,6 @@ def bond_rotations(d_hat: torch.Tensor) -> torch.Tensor:
     x = x / x.norm(dim=-1, keepdim=True)
     y = torch.linalg.cross(d_hat, x)
     return torch.stack([x, y, d_hat], dim=-1)
-
-
-def orbital_rotations(R: torch.Tensor, basis: Basis) -> torch.Tensor:
-    """
-    Block-diagonal real-orbital rotation matrices D(R) (E, n_orb, n_orb), such that the
-    lab-frame orbitals are phi_lab = D(R) phi_rotated.
-    """
-    E, no = R.shape[0], basis.n_orb
-    Dd = None
-    if 2 in basis.ls:
-        T = D_TENSORS.to(R)
-        # (R^T T_mu R)_ij, then project onto T_a
-        M = torch.einsum("eki,mkl,elj->emij", R, T, R)
-        Dd = torch.einsum("emij,aij->ema", M, T)
-    # assembled out of place (rows of blocks), so it can be vmapped
-    rows = []
-    for off, l in zip(basis.shell_offsets, basis.ls):
-        block = {0: R.new_ones(E, 1, 1), 1: R, 2: Dd}[l]
-        n = block.shape[-1]
-        rows.append(
-            torch.cat([R.new_zeros(E, n, off), block, R.new_zeros(E, n, no - off - n)], dim=-1)
-        )
-    return torch.cat(rows, dim=1)
 
 
 # Valence shells used by the "auto" per-element basis. Anything not listed gets spd: transition
