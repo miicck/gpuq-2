@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from gpuq.data import NeighborConfig
-from gpuq.orbitals import ElementBasis, bond_rotations, orbital_rotations
+from gpuq.orbitals import MAX_Z, ElementBasis, bond_rotations, orbital_rotations
 
 PAD_ENERGY = 100.0  # eV, diagonal of padding states (well outside any fitting window)
 
@@ -36,7 +36,6 @@ class ModelConfig:
     hidden: int = 320
     n_rbf: int = 32
     n_layers: int = 7
-    max_z: int = 100
     avg_neighbors: float = 46.0  # typical directed bonds per atom (message normalisation)
     # Per-structure rigid energy shift from mean-pooled atom features. Targets are relative to
     # E_F, a global property that purely local on-site energies struggle to place.
@@ -142,7 +141,7 @@ class TightBindingModel(nn.Module):
         self.element_basis = ElementBasis(cfg.basis)
         self.basis = self.element_basis.padded  # per-atom layout of the predicted parameters
         H = cfg.hidden
-        self.embed = nn.Embedding(cfg.max_z + 1, H)
+        self.embed = nn.Embedding(MAX_Z + 1, H)
         self.rbf = RadialBasis(cfg.n_rbf, cfg.max_cutoff)
         self.layers = nn.ModuleList(
             Interaction(H, cfg.n_rbf, cfg.avg_neighbors) for _ in range(cfg.n_layers)
@@ -164,11 +163,9 @@ class TightBindingModel(nn.Module):
         self.register_buffer("bond_sign", sign, persistent=False)
         self.register_buffer("orbital_shell", self.basis.orbital_shell, persistent=False)
         self.register_buffer(
-            "orbital_mask", self.element_basis.orbital_mask(cfg.max_z), persistent=False
+            "orbital_mask", self.element_basis.orbital_mask(MAX_Z), persistent=False
         )
-        self.register_buffer(
-            "valence", self.element_basis.valence_table(cfg.max_z), persistent=False
-        )
+        self.register_buffer("valence", self.element_basis.valence_table(MAX_Z), persistent=False)
 
     def valence_electrons(self, batch: dict) -> torch.Tensor:
         """(S,) electrons the TB basis describes in each structure; -1 if any element's is unknown."""

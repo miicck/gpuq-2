@@ -41,13 +41,12 @@ uv run gpuq-plot-training runs/my-run
 - **Option defaults:** a 4.5M-parameter model (`--hidden 320 --n-layers 7`, about gpuq's
   size) trained with the band loss for 50 epochs under one cosine (`--lr` 5e-4 peak, `--warmup`
   1000); `--overlap` defaults to True. On an RTX 5090 this takes about 10 h, more on a busy card.
-- **Loss:** `--loss band` (default) trains on
+- **Loss:** training is on
   bands matched by index (see Metric): the weighted mean Huber loss over matched pairs
-  (quadratic below `--huber-delta`, default 1 eV), with the same `--fermi-weight` emphasis near
+  (quadratic below `--huber-delta`, default 1 eV), with `--fermi-weight` emphasis near
   E_F, and pairs outside the window tapered by exp(-(d/τ)²) at distance d from it
-  (`--band-taper` τ, default 1 eV; 0 ignores them); `--loss w1` trains on the windowed W1
-  below instead. Either way,
-  validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
+  (`--band-taper` τ, default 1 eV; 0 ignores them).
+  Validation reports W1 and the band-matched MAE/RMSE (`val_band_mae`, `val_band_rmse` in
   `log.csv`), and `best.pt` is chosen by the training loss on validation.
 - **Quick test:** add `--limit 50000` to train on a random subset.
 - **Warm restarts:** `--append` continues the run in `--out` from its `last.pt` with a fresh
@@ -79,8 +78,9 @@ Every command takes `--help`.
 
 ## Metric
 
-W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (default
-−8 to +4 eV about the Fermi level), where N(E) counts states below E. It is averaged over
+W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (`--e-lo`,
+default −8 eV, to each structure's `e_max`, at most `gpuq-prepare --e-hi`, default +4 eV, about
+the Fermi level), where N(E) counts states below E. It is averaged over
 k-points and normalised by the number of states in the window. It needs no matching of
 predicted bands to DFT bands. Its weakness: a band that sits just inside the window on one side
 and just outside on the other changes the state count for the rest of the window, so a small
@@ -152,10 +152,9 @@ uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
 Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
 batch's. `--epc-ramp f` ramps W linearly up from 0 over the first fraction f of training (gpuq
 ramps over its first 1M structures). The DFT phonons are fed to the model, as in `gpuq-epc`, at the stored smearing nearest
-`--epc-smearing` (default 0.272 eV). The k mesh is each calculation's DFT grid (`--epc-mesh dft`, the
-default): the la2F grid its λ_qν are summed over, so the TB sum has the same discretisation as its
-target. `--epc-mesh spacing` uses one with at most `--epc-k-spacing` (default 0.2 Å⁻¹) between
-points instead, as `gpuq-epc` does for inference. The loss is on r = log(`--epc-floor` + λ) − log(floor +
+`--epc-smearing` (default 0.272 eV). The k mesh is each calculation's DFT grid: the
+la2F grid its λ_qν are summed over, so the TB sum has the same discretisation as its target
+(calculations without a recorded grid are left out). The loss is on r = log(`--epc-floor` + λ) − log(floor +
 λ_DFT) (floor default 0.01) per group of degenerate modes. It is relative where λ is well above
 the floor, absolute below, and it doesn't depend on the basis chosen within a degenerate subspace.
 Each r costs a Huber loss, quadratic up to `--epc-robust-scale` (default 1) and linear beyond.

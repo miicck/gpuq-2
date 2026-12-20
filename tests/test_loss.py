@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from gpuq.loss import WindowedBandLoss
+from gpuq.loss import window_w1
 
 
 def make_batch(S=2, K=3, B=10, seed=0, lo=-7.0, hi=3.0):
@@ -17,127 +17,45 @@ def make_batch(S=2, K=3, B=10, seed=0, lo=-7.0, hi=3.0):
 
 def test_exact_bands_cost_nothing_and_spare_bands_outside_are_free():
     eig, batch = make_batch()
-    loss = WindowedBandLoss()
-    assert loss(eig, batch)["w1"].max() < 1e-6
+    assert window_w1(eig, batch)["w1"].max() < 1e-6
     spare = torch.cat([eig, torch.full((*eig.shape[:2], 3), 50.0)], dim=-1)
-    assert loss(spare, batch)["w1"].max() < 1e-6
+    assert window_w1(spare, batch)["w1"].max() < 1e-6
 
 
 def test_w1_measures_a_rigid_shift_in_ev_per_state():
     eig, batch = make_batch()
-    loss = WindowedBandLoss(de=0.001)
-    w1 = loss(eig + 0.1, batch)["w1"]
+    w1 = window_w1(eig + 0.1, batch, de=0.001)["w1"]
     assert torch.allclose(w1, torch.full_like(w1, 0.1), atol=2e-3)
 
 
 def test_missing_band_is_penalised():
     eig, batch = make_batch()
-    loss = WindowedBandLoss()
     missing = eig.clone()
     missing[..., 3] = 50.0
-    assert loss(torch.sort(missing, -1).values, batch)["w1"].min() > 0.1
+    assert window_w1(torch.sort(missing, -1).values, batch)["w1"].min() > 0.1
 
 
-def test_gradient_matches_finite_differences():
-    eig, batch = make_batch(S=1, K=2, B=6, seed=1)
-    loss = WindowedBandLoss(de=0.0005, fermi_weight=3.0)
-    g = torch.Generator().manual_seed(2)
-    tb = eig + 0.12 * torch.randn(eig.shape, generator=g)
-    tb = torch.sort(tb, -1).values.requires_grad_(True)
-    loss(tb, batch)["loss"].backward()
-    h = 0.01
-    for k in range(2):
-        for i in range(6):
-            up, dn = tb.detach().clone(), tb.detach().clone()
-            up[0, k, i] += h
-            dn[0, k, i] -= h
-            fd = (loss(up, batch)["loss"] - loss(dn, batch)["loss"]) / (2 * h)
-            assert torch.isclose(tb.grad[0, k, i], fd, rtol=0.1, atol=0.01), (k, i)
-
-
-def test_gradient_descent_recovers_dft_bands():
-    eig, batch = make_batch()
-    loss = WindowedBandLoss()
-    g = torch.Generator().manual_seed(3)
-    x = (torch.rand(*eig.shape[:2], 14, generator=g) * 10 - 7).requires_grad_(True)
-    opt = torch.optim.Adam([x], lr=0.05)
-    for step in range(600):
-        for pg in opt.param_groups:
-            pg["lr"] = 0.05 * (1 - step / 600) + 1e-3
-        opt.zero_grad()
-        loss(torch.sort(x, -1).values, batch)["loss"].backward()
-        opt.step()
-    assert loss(torch.sort(x, -1).values, batch)["w1"].max() < 0.05
-
-
-def test_degenerate_tb_bands_are_split_towards_their_dft_partners():
-    # DFT bands at -2 and 0; both TB bands degenerate at -1 -> lower pulled down, upper up
+def test_w1_window_reaches_each_structures_e_max():
+    # DFT complete up to 6 eV: a TB band misplaced at 5.5 eV (DFT 4.5) is charged
     batch = {
-        "eig": torch.tensor([[[-2.0, 0.0]]]),
+        "eig": torch.tensor([[[-1.0, 4.5]]]),
         "kw": torch.ones(1, 1),
-        "e_max": torch.tensor([4.0]),
+        "e_max": torch.tensor([6.0]),
     }
-    tb = torch.tensor([[[-1.0, -1.0]]], requires_grad=True)
-    WindowedBandLoss(fermi_weight=0.0)(tb, batch)["loss"].backward()
-    assert tb.grad[0, 0, 0] > 0  # descent moves it down
-    assert tb.grad[0, 0, 1] < 0  # descent moves it up
+    tb = torch.tensor([[[-1.0, 5.5]]])
+    assert abs(window_w1(tb, batch)["w1"].item() - 0.5) < 0.03
 
 
 def test_w1_per_state_is_bounded_by_the_window_even_with_no_dft_states():
     # A wide-gap case: no DFT states in the window at all, TB has spurious bands in it
-    loss = WindowedBandLoss(e_lo=-8.0, e_hi=4.0, fermi_weight=0.0)
     batch = {
         "eig": torch.tensor([[[-20.0, 10.0]]]),
         "kw": torch.ones(1, 1),
         "e_max": torch.tensor([4.0]),
     }
     tb = torch.tensor([[[-7.9, -7.8, -7.7, 3.0]]])
-    w1 = loss(tb, batch)["w1"]
+    w1 = window_w1(tb, batch, e_lo=-8.0)["w1"]
     assert 0 < w1.item() <= 12.0
-
-
-def test_missing_bands_are_pulled_back_into_the_window():
-    loss = WindowedBandLoss(e_lo=-8.0, e_hi=4.0, fermi_weight=0.0)
-    batch = {
-        "eig": torch.tensor([[[-5.0, -1.0]]]),
-        "kw": torch.ones(1, 1),
-        "e_max": torch.tensor([4.0]),
-    }
-    # one TB band inside, one far below the window, one above, and padding: one band is missing
-    tb = torch.tensor([[[-12.0, -1.0, 6.0, 100.0]]], requires_grad=True)
-    out = loss(tb, batch)
-    out["loss"].backward()
-    assert out["pull"] > 0
-    assert tb.grad[0, 0, 2] > 0  # the nearest outside band (2 eV above) is pulled down
-    assert tb.grad[0, 0, 0] == 0  # only as many bands as are missing
-    assert tb.grad[0, 0, 3] == 0  # padding is never pulled
-
-
-def test_no_pull_without_a_deficit():
-    eig, batch = make_batch()
-    loss = WindowedBandLoss()
-    extra = torch.cat([eig, torch.full((*eig.shape[:2], 2), -20.0)], -1)
-    extra = torch.sort(extra, -1).values.requires_grad_(True)
-    out = loss(extra, batch)
-    out["loss"].backward()
-    assert out["pull"] == 0
-    assert (extra.grad[extra.detach() < -8] == 0).all()
-
-
-def test_gradient_descent_recovers_bands_starting_outside_the_window():
-    eig, batch = make_batch()
-    loss = WindowedBandLoss()
-    g = torch.Generator().manual_seed(4)
-    # every TB band starts well below the window
-    x = (torch.rand(*eig.shape[:2], 12, generator=g) * 4 - 16).requires_grad_(True)
-    opt = torch.optim.Adam([x], lr=0.1)
-    for step in range(800):
-        for pg in opt.param_groups:
-            pg["lr"] = 0.1 * (1 - step / 800) + 1e-3
-        opt.zero_grad()
-        loss(torch.sort(x, -1).values, batch)["loss"].backward()
-        opt.step()
-    assert loss(torch.sort(x, -1).values, batch)["w1"].max() < 0.1
 
 
 def test_band_matched_error_finds_the_offset_and_ignores_padding():

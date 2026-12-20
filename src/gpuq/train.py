@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
-from gpuq.loss import BandMatchedLoss, WindowedBandLoss, band_matched_error
+from gpuq.loss import BandMatchedLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
 
 BATCH_LOG = "batches.csv"
@@ -121,11 +121,17 @@ def setup_device() -> torch.device:
 # Config fields added after checkpoints already existed, with the values that reproduce how
 # those older models were built (their current defaults may differ).
 LEGACY_CONFIG = {"global_shift": False, "overlap": False}
+# Config fields since removed, with the one value they ever had
+REMOVED_CONFIG = {"max_z": 100}
 
 
 def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
-    cfg = ModelConfig(**{**LEGACY_CONFIG, **ck["model_config"]})
+    fields = {**LEGACY_CONFIG, **ck["model_config"]}
+    for f, v in REMOVED_CONFIG.items():
+        if fields.pop(f, v) != v:
+            raise ValueError(f"{path}: {f}={ck['model_config'][f]} is no longer supported")
+    cfg = ModelConfig(**fields)
     model = TightBindingModel(cfg).to(device)
     model.load_state_dict(ck["model"])
     return model, ck
@@ -191,7 +197,6 @@ MODEL_HELP = {
     "hidden": "width of the atom features",
     "n_rbf": "radial basis functions per bond",
     "n_layers": "message-passing layers",
-    "max_z": "largest atomic number embedded",
     "avg_neighbors": "typical directed bonds per atom (message normalisation)",
     "global_shift": "predict a rigid energy shift per structure from mean-pooled atom features "
     "(helps place E_F, which local on-site energies struggle to)",
@@ -290,34 +295,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--e-lo", type=float, default=-8.0, help="bottom of the fitted energy window (eV from E_F)"
     )
     g.add_argument(
-        "--e-hi",
-        type=float,
-        default=4.0,
-        help="top of the W1 energy grid (eV from E_F); each structure's window ends at its e_max",
-    )
-    g.add_argument(
         "--fermi-weight",
         type=float,
         default=4.0,
         help="extra weight on states near E_F: 1 + this x a Gaussian of width 1 eV",
     )
     g.add_argument(
-        "--loss",
-        choices=["w1", "band"],
-        default="band",
-        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
-    )
-    g.add_argument(
         "--huber-delta",
         type=float,
         default=1.0,
-        help="--loss band: error (eV) above which the per-band loss grows linearly",
+        help="error (eV) above which the per-band loss grows linearly",
     )
     g.add_argument(
         "--band-taper",
         type=float,
         default=1.0,
-        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
+        help="matched pairs outside the window are weighted exp(-(d/taper)^2) at "
         "distance d (eV) from it (0: ignore them)",
     )
     g.add_argument(
@@ -369,19 +362,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.272,
         help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
-    )
-    g.add_argument(
-        "--epc-mesh",
-        choices=["dft", "spacing"],
-        default="dft",
-        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
-        "summed over), or one by --epc-k-spacing",
-    )
-    g.add_argument(
-        "--epc-k-spacing",
-        type=float,
-        default=0.2,
-        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
     )
     g.add_argument(
         "--epc-max-sc-atoms",
@@ -460,18 +440,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def make_loss_fn(args, device) -> BandMatchedLoss | WindowedBandLoss:
-    if args.loss == "band":
-        loss_fn = BandMatchedLoss(
-            args.e_lo,
-            args.e_hi,
-            fermi_weight=args.fermi_weight,
-            huber_delta=args.huber_delta,
-            taper=args.band_taper,
-        )
-    else:
-        loss_fn = WindowedBandLoss(args.e_lo, args.e_hi, fermi_weight=args.fermi_weight)
-    return loss_fn.to(device)
+def make_loss_fn(args, device) -> BandMatchedLoss:
+    return BandMatchedLoss(
+        args.e_lo,
+        fermi_weight=args.fermi_weight,
+        huber_delta=args.huber_delta,
+        taper=args.band_taper,
+    ).to(device)
 
 
 class EpcTraining:
@@ -485,8 +460,6 @@ class EpcTraining:
             basis=model.element_basis,
             neighbors=model.cfg.neighbors,
             smearing_ev=args.epc_smearing,
-            mesh=args.epc_mesh,
-            k_spacing=args.epc_k_spacing,
             max_sc_atoms=args.epc_max_sc_atoms,
             max_dft_lambda=args.epc_max_dft_lambda,
             exclude_z=exclude_z,

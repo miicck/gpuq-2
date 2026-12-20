@@ -38,9 +38,8 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
         ["--exclude-f-block"],
         ["--overlap", "True"],
         ["--until", "+4s"],
-        ["--loss", "w1"],
-        ["--loss", "band", "--band-taper", "0"],
-        ["--loss", "band", "--band-offset", "search"],
+        ["--band-taper", "0"],
+        ["--band-offset", "search"],
         ["--seed", "3"],
         ["--overlap", "True", "--epc-weight", "1", "--epc-every", "1"],
         ["--epc-weight", "1", "--epc-every", "1", "--epc-groups", "0", "--epc-max-k", "0"]
@@ -52,8 +51,6 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
             "cauchy",
             "--epc-total-weight",
             "1",
-            "--epc-mesh",
-            "spacing",
         ],
     ],
 )
@@ -65,7 +62,7 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     write_tiny_dataset(data)
     if "--epc-weight" in extra:
         write_epc(tmp_path / "epc.parquet")
-        epc = ["--epc-data", str(tmp_path / "epc.parquet"), "--epc-k-spacing", "1.5"]
+        epc = ["--epc-data", str(tmp_path / "epc.parquet")]
         extra = epc + ["--epc-val", "2", "--epc-max-k", "4"] + extra  # later flags win
     out = tmp_path / "run"
     monkeypatch.setattr(
@@ -156,6 +153,7 @@ def test_checkpoints_from_before_new_config_fields_still_load(tmp_path):
     model = TightBindingModel(ModelConfig(**old_cfg))
     for field in ("global_shift", "overlap"):  # as written before these fields existed
         del old_cfg[field]
+    old_cfg["max_z"] = 100  # since removed
     torch.save({"model": model.state_dict(), "model_config": old_cfg}, tmp_path / "old.pt")
     loaded, _ = load_checkpoint(str(tmp_path / "old.pt"))
     assert loaded.shift_head is None and loaded.overlap_head is None

@@ -8,12 +8,12 @@ import numpy as np
 import torch
 
 from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
-from gpuq.loss import WindowedBandLoss, band_matched_error
+from gpuq.loss import band_matched_error, window_w1
 from gpuq.train import load_checkpoint, setup_device
 
 
 @torch.no_grad()
-def per_structure_metrics(model, ds, loss_fn, device, batch_size, workers):
+def per_structure_metrics(model, ds, e_lo, device, batch_size, workers):
     model.eval()
     ids, w1, w1f, mae, rmse = [], [], [], [], []
     loader = make_loader(
@@ -28,8 +28,8 @@ def per_structure_metrics(model, ds, loss_fn, device, batch_size, workers):
         batch = to_device(batch, device)
         batch["n_valence"] = model.valence_electrons(batch)
         eps = model(batch)
-        out = loss_fn(eps, batch)
-        bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
+        out = window_w1(eps, batch, e_lo)
+        bm = band_matched_error(eps, batch, e_lo=e_lo)
         ids += batch["ids"]
         w1 += out["w1"].tolist()
         w1f += out["w1_fermi"].tolist()
@@ -169,9 +169,8 @@ def main():
         max_k=args.get("max_k"),  # fixed subset of large k-meshes, as for validation
         resample_k=False,
     )
-    loss_fn = WindowedBandLoss(args["e_lo"], args["e_hi"], fermi_weight=0.0).to(device)
     ids, w1, w1f, mae, rmse = per_structure_metrics(
-        model, ds, loss_fn, device, a.batch_size, a.workers
+        model, ds, args["e_lo"], device, a.batch_size, a.workers
     )
     metrics = {
         "split": a.split,
@@ -213,7 +212,7 @@ def main():
             device,
             os.path.join(out, f"bands_{rank:02d}_w1_{w1[i]:.3f}.png"),
             args["e_lo"],
-            args["e_hi"],
+            float(ds.e_max.max()),  # the window's top
             full_k=full_k,
             k_tol=a.k_tol,
         )
