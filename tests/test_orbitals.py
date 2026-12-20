@@ -50,19 +50,19 @@ def test_element_basis_auto_and_overrides():
 
 def test_valence_electrons_follow_the_basis():
     from ase.data import atomic_numbers as Z
-    from gpuq.orbitals import ElementBasis, valence_electrons
+    from gpuq.orbitals import ElementBasis
 
     auto = ElementBasis("auto")
     want = {"H": 1, "O": 6, "Mg": 2, "Si": 4, "K": 1, "Fe": 8, "Zn": 12, "Rh": 9, "Ga": 3,
             "Pb": 4, "Ba": 2, "La": 3, "Hf": 4, "Hg": 12, "Th": 4}
     for sym, n in want.items():
-        assert valence_electrons(Z[sym], auto.shells_for(Z[sym])) == n, sym
+        assert auto.valence_electrons(Z[sym]) == n, sym
     # the full d10 of p-block elements counts once the basis has a d shell for it
-    assert valence_electrons(Z["Ga"], "spd") == 13
-    assert valence_electrons(Z["Zn"], "sp") == 2
+    assert ElementBasis("spd").valence_electrons(Z["Ga"]) == 13
+    assert ElementBasis("sp").valence_electrons(Z["Zn"]) == 2
     # ambiguous or impossible: f-block, Lu, transition metals without d, more than the shells hold
     for sym, shells in [("Ce", "spd"), ("Gd", "spd"), ("Lu", "spd"), ("U", "spd"), ("Fe", "sp"), ("C", "s")]:
-        assert valence_electrons(Z[sym], shells) is None, sym
+        assert ElementBasis(shells).valence_electrons(Z[sym]) is None, sym
     table = auto.valence_table(100)
     assert table[Z["Rh"]] == 9 and table[Z["Gd"]] == -1 and table[0] == -1
 
