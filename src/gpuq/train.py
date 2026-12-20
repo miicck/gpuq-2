@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -178,397 +179,582 @@ def evaluate_epc(model, ds, loss_args: dict) -> float:
     return float(np.mean(losses)) if losses else float("nan")
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data", default="data/bands.parquet")
-    p.add_argument("--out", default="runs/default")
-    p.add_argument("--limit", type=int, default=None, help="use only this many train structures")
-    p.add_argument(
+# Help for the model options, which come from ModelConfig's fields
+MODEL_HELP = {
+    "basis": 'orbital shells per element: "auto", one shell string for all (e.g. "spd"), '
+    'either followed by per-element overrides such as "auto,Li:spd,Cs:sp"',
+    "n_neighbors": "bonds: each atom bonds at least to its this-many nearest neighbours "
+    "(for message passing and hopping)",
+    "neighbor_margin": "bonds: an atom's bonding radius is this x the distance to its "
+    "n-neighbors-th nearest neighbour (> 1 lets the envelope vanish smoothly)",
+    "max_cutoff": "bonds: largest bonding radius (Angstrom), also the range of the radial basis",
+    "hidden": "width of the atom features",
+    "n_rbf": "radial basis functions per bond",
+    "n_layers": "message-passing layers",
+    "max_z": "largest atomic number embedded",
+    "avg_neighbors": "typical directed bonds per atom (message normalisation)",
+    "global_shift": "predict a rigid energy shift per structure from mean-pooled atom features "
+    "(helps place E_F, which local on-site energies struggle to)",
+    "overlap": "non-orthogonal TB: also predict overlap integrals and solve H c = e S c",
+    "overlap_floor": "smallest allowed eigenvalue of the overlap matrix S",
+}
+
+USAGE = """%(prog)s [--data PARQUET] [--out DIR] [--epochs N | --until WHEN]
+                  [--resume CHECKPOINT | --append] [--epc-weight W] [option ...]"""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gpuq-train",
+        usage=USAGE,
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    g = p.add_argument_group("data")
+    g.add_argument(
+        "--data", default="data/bands.parquet", help="band structures, from gpuq-prepare"
+    )
+    g.add_argument("--limit", type=int, default=None, help="use only this many train structures")
+    g.add_argument(
         "--max-k",
         type=int,
         default=128,
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
     )
-    p.add_argument(
+    g.add_argument(
         "--exclude-f-block",
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
     )
-    p.add_argument("--epochs", type=float, default=50.0)
-    p.add_argument(
-        "--until",
-        default=None,
-        help="train until this wall-clock deadline instead of for --epochs: HH:MM (next "
-        "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
-        "time, and the final full validation is budgeted to finish by the deadline.",
+    g.add_argument(
+        "--workers", type=int, default=8, help="data-loading worker processes (0: load in-process)"
     )
-    p.add_argument("--batch-size", type=int, default=32, help="structures per batch")
-    p.add_argument("--lr", type=float, default=5e-4)
-    p.add_argument("--weight-decay", type=float, default=1e-5)
-    p.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
-    p.add_argument(
-        "--val-structures",
-        type=int,
-        default=2000,
-        help="fixed random subset of val used for periodic validation (full val at the end)",
+
+    g = p.add_argument_group("output and checkpoints")
+    g.add_argument(
+        "--out",
+        default="runs/default",
+        help="run directory: log.csv, batches.csv and the checkpoints best.pt and last.pt",
     )
-    p.add_argument("--e-lo", type=float, default=-8.0)
-    p.add_argument("--e-hi", type=float, default=4.0)
-    p.add_argument("--fermi-weight", type=float, default=4.0)
-    p.add_argument(
-        "--loss",
-        choices=["w1", "band"],
-        default="band",
-        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
-    )
-    p.add_argument(
-        "--huber-delta",
-        type=float,
-        default=1.0,
-        help="--loss band: error (eV) above which the per-band loss grows linearly",
-    )
-    p.add_argument(
-        "--band-taper",
-        type=float,
-        default=1.0,
-        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
-        "distance d (eV) from it (0: ignore them)",
-    )
-    p.add_argument(
-        "--band-offset",
-        choices=["count", "search"],
-        default="count",
-        help="band matching (loss and metric): TB/DFT band offset from the electron count where "
-        "known (count), or always the best-fitting offset (search)",
-    )
-    p.add_argument(
-        "--overlap-penalty",
-        type=float,
-        default=10.0,
-        help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
-    )
-    p.add_argument(
-        "--epc-weight",
-        type=float,
-        default=0.0,
-        help="weight of the electron-phonon coupling loss (0: bands only). Every --epc-every "
-        "steps, one (calculation, q) of --epc-data adds epc-weight x its loss on lambda_qnu",
-    )
-    p.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
-    p.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
-    p.add_argument(
-        "--epc-ramp",
-        type=float,
-        default=0.0,
-        help="ramp the EPC weight linearly up from 0 over this fraction of training (0: off)",
-    )
-    p.add_argument(
-        "--epc-groups",
-        type=int,
-        default=2,
-        help="groups of degenerate modes per EPC term (a random subset, or 0 for all; each "
-        "costs two forward-mode passes per mode)",
-    )
-    p.add_argument(
-        "--epc-max-k",
-        type=int,
-        default=32,
-        help="most k-points in an EPC term's Fermi-surface sum: the whole mesh if it has no more, "
-        "else this many drawn by their DOS at E_F (0: always the whole mesh)",
-    )
-    p.add_argument(
-        "--epc-smearing",
-        type=float,
-        default=0.272,
-        help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
-    )
-    p.add_argument(
-        "--epc-mesh",
-        choices=["dft", "spacing"],
-        default="dft",
-        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
-        "summed over), or one by --epc-k-spacing",
-    )
-    p.add_argument(
-        "--epc-k-spacing",
-        type=float,
-        default=0.2,
-        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
-    )
-    p.add_argument(
-        "--epc-max-sc-atoms",
-        type=int,
-        default=48,
-        help="leave out q-points whose commensurate supercell has more atoms",
-    )
-    p.add_argument(
-        "--epc-q-weighted",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="draw EPC items by their q's Brillouin-zone weight (else uniformly over items)",
-    )
-    p.add_argument(
-        "--epc-max-dft-lambda",
-        type=float,
-        default=10.0,
-        help="leave out groups of degenerate modes with a DFT lambda above this or below 0 "
-        "(double-delta noise)",
-    )
-    p.add_argument(
-        "--epc-floor",
-        type=float,
-        default=0.01,
-        help="EPC loss: on log(floor + lambda) of each group of degenerate modes",
-    )
-    p.add_argument(
-        "--epc-robust",
-        choices=["cauchy", "huber"],
-        default="huber",
-        help="EPC loss per group: Huber (gradient constant beyond --epc-robust-scale) or Cauchy "
-        "(gradient falls off beyond it; gpuq uses scale 0.5)",
-    )
-    p.add_argument(
-        "--epc-robust-scale",
-        type=float,
-        default=1.0,
-        help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
-    )
-    p.add_argument(
-        "--epc-total-weight",
-        type=float,
-        default=0.0,
-        help="EPC loss: weight of the term on the summed lambda of the term's groups (the q's "
-        "total lambda only with --epc-groups 0)",
-    )
-    p.add_argument(
-        "--epc-max-lambda",
-        type=float,
-        default=3.0,
-        help="TB lambdas of a group above this are penalised (DFT's reach ~1.5)",
-    )
-    p.add_argument(
-        "--epc-unphysical-weight",
-        type=float,
-        default=0.3,
-        help="weight of the penalty on TB lambdas above --epc-max-lambda (0: off)",
-    )
-    p.add_argument(
-        "--epc-detach-fs",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
-        "(bands, E_F, N_F) fixed for the band loss to train",
-    )
-    p.add_argument(
-        "--epc-val",
-        type=int,
-        default=50,
-        help="validation (calculation, q) items for val_epc_loss (whole mesh, every mode)",
-    )
-    p.add_argument(
+    g.add_argument(
         "--resume",
         default=None,
         help="checkpoint to initialise from (weights only: the optimiser and the warm-up + cosine "
         "schedule start afresh, i.e. a warm restart)",
     )
-    p.add_argument(
+    g.add_argument(
         "--append",
         action="store_true",
         help="continue the run in --out: a warm restart from its last.pt (or --resume), with "
         "log.csv and batches.csv appended to and step/epoch/time carried on, so the run's "
         "history stays one continuous curve; best.pt is replaced only by a better val loss",
     )
-    p.add_argument(
+
+    g = p.add_argument_group("optimisation and schedule")
+    g.add_argument(
+        "--epochs", type=float, default=50.0, help="length of training (fractions allowed)"
+    )
+    g.add_argument(
+        "--until",
+        default=None,
+        help="train until this wall-clock deadline instead of for --epochs: HH:MM (next "
+        "occurrence), ISO date-time or +duration (+30m, +11h). The cosine schedule runs on "
+        "time, and the final full validation is budgeted to finish by the deadline.",
+    )
+    g.add_argument("--batch-size", type=int, default=32, help="structures per batch")
+    g.add_argument(
+        "--lr",
+        type=float,
+        default=5e-4,
+        help="peak AdamW learning rate (warm-up, then a cosine to 0)",
+    )
+    g.add_argument("--weight-decay", type=float, default=1e-5, help="AdamW weight decay")
+    g.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
+    g.add_argument("--clip", type=float, default=1.0, help="gradient-norm clipping threshold")
+    g.add_argument(
         "--seed", type=int, default=0, help="seed for initialisation and the training batch order"
     )
+
+    g = p.add_argument_group("validation")
+    g.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
+    g.add_argument(
+        "--val-structures",
+        type=int,
+        default=2000,
+        help="fixed random subset of val used for periodic validation (full val at the end)",
+    )
+
+    g = p.add_argument_group("band loss")
+    g.add_argument(
+        "--e-lo", type=float, default=-8.0, help="bottom of the fitted energy window (eV from E_F)"
+    )
+    g.add_argument(
+        "--e-hi",
+        type=float,
+        default=4.0,
+        help="top of the W1 energy grid (eV from E_F); each structure's window ends at its e_max",
+    )
+    g.add_argument(
+        "--fermi-weight",
+        type=float,
+        default=4.0,
+        help="extra weight on states near E_F: 1 + this x a Gaussian of width 1 eV",
+    )
+    g.add_argument(
+        "--loss",
+        choices=["w1", "band"],
+        default="band",
+        help="w1: windowed state-count W1; band: Huber loss on bands matched by index (gpuq-style)",
+    )
+    g.add_argument(
+        "--huber-delta",
+        type=float,
+        default=1.0,
+        help="--loss band: error (eV) above which the per-band loss grows linearly",
+    )
+    g.add_argument(
+        "--band-taper",
+        type=float,
+        default=1.0,
+        help="--loss band: matched pairs outside the window are weighted exp(-(d/taper)^2) at "
+        "distance d (eV) from it (0: ignore them)",
+    )
+    g.add_argument(
+        "--band-offset",
+        choices=["count", "search"],
+        default="count",
+        help="band matching (loss and metric): TB/DFT band offset from the electron count where "
+        "known (count), or always the best-fitting offset (search)",
+    )
+    g.add_argument(
+        "--overlap-penalty",
+        type=float,
+        default=10.0,
+        help="weight of the penalty keeping overlap eigenvalues above 2 x overlap_floor",
+    )
+
+    g = p.add_argument_group("electron-phonon coupling (EPC) loss")
+    g.add_argument(
+        "--epc-weight",
+        type=float,
+        default=0.0,
+        help="weight of the electron-phonon coupling loss (0: bands only). Every --epc-every "
+        "steps, one (calculation, q) of --epc-data adds epc-weight x its loss on lambda_qnu",
+    )
+    g.add_argument("--epc-data", default="data/epc.parquet", help="from gpuq-prepare-epc")
+    g.add_argument("--epc-every", type=int, default=8, help="steps between EPC terms")
+    g.add_argument(
+        "--epc-ramp",
+        type=float,
+        default=0.0,
+        help="ramp the EPC weight linearly up from 0 over this fraction of training (0: off)",
+    )
+    g.add_argument(
+        "--epc-groups",
+        type=int,
+        default=2,
+        help="groups of degenerate modes per EPC term (a random subset, or 0 for all; each "
+        "costs two forward-mode passes per mode)",
+    )
+    g.add_argument(
+        "--epc-max-k",
+        type=int,
+        default=32,
+        help="most k-points in an EPC term's Fermi-surface sum: the whole mesh if it has no more, "
+        "else this many drawn by their DOS at E_F (0: always the whole mesh)",
+    )
+    g.add_argument(
+        "--epc-smearing",
+        type=float,
+        default=0.272,
+        help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
+    )
+    g.add_argument(
+        "--epc-mesh",
+        choices=["dft", "spacing"],
+        default="dft",
+        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
+        "summed over), or one by --epc-k-spacing",
+    )
+    g.add_argument(
+        "--epc-k-spacing",
+        type=float,
+        default=0.2,
+        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
+    )
+    g.add_argument(
+        "--epc-max-sc-atoms",
+        type=int,
+        default=48,
+        help="leave out q-points whose commensurate supercell has more atoms",
+    )
+    g.add_argument(
+        "--epc-q-weighted",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="draw EPC items by their q's Brillouin-zone weight (else uniformly over items)",
+    )
+    g.add_argument(
+        "--epc-max-dft-lambda",
+        type=float,
+        default=10.0,
+        help="leave out groups of degenerate modes with a DFT lambda above this or below 0 "
+        "(double-delta noise)",
+    )
+    g.add_argument(
+        "--epc-floor",
+        type=float,
+        default=0.01,
+        help="EPC loss: on log(floor + lambda) of each group of degenerate modes",
+    )
+    g.add_argument(
+        "--epc-robust",
+        choices=["cauchy", "huber"],
+        default="huber",
+        help="EPC loss per group: Huber (gradient constant beyond --epc-robust-scale) or Cauchy "
+        "(gradient falls off beyond it; gpuq uses scale 0.5)",
+    )
+    g.add_argument(
+        "--epc-robust-scale",
+        type=float,
+        default=1.0,
+        help="error in log(floor + lambda) beyond which the EPC loss stops being quadratic",
+    )
+    g.add_argument(
+        "--epc-total-weight",
+        type=float,
+        default=0.0,
+        help="EPC loss: weight of the term on the summed lambda of the term's groups (the q's "
+        "total lambda only with --epc-groups 0)",
+    )
+    g.add_argument(
+        "--epc-max-lambda",
+        type=float,
+        default=3.0,
+        help="TB lambdas of a group above this are penalised (DFT's reach ~1.5)",
+    )
+    g.add_argument(
+        "--epc-unphysical-weight",
+        type=float,
+        default=0.3,
+        help="weight of the penalty on TB lambdas above --epc-max-lambda (0: off)",
+    )
+    g.add_argument(
+        "--epc-detach-fs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="train lambda only through the electron-phonon matrix, holding the Fermi surface "
+        "(bands, E_F, N_F) fixed for the band loss to train",
+    )
+    g.add_argument(
+        "--epc-val",
+        type=int,
+        default=50,
+        help="validation (calculation, q) items for val_epc_loss (whole mesh, every mode)",
+    )
+
+    g = p.add_argument_group("model (ignored with --resume / --append: the checkpoint's is used)")
     for f, v in ModelConfig().to_dict().items():
-        p.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
-    a = p.parse_args()
+        g.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v, help=MODEL_HELP[f])
+    return p
 
-    torch.manual_seed(a.seed)
-    device = setup_device()
-    os.makedirs(a.out, exist_ok=True)
-    # --append: carry the earlier cycles' counters on (offsets added to everything logged)
-    step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
-    if a.append:
-        prev = previous_run(a.out, a.epc_weight)
-        step0, epoch0, time0, best0 = prev["step"], prev["epoch"], prev["time"], prev["best"]
-        a.resume = a.resume or os.path.join(a.out, "last.pt")
-        shutil.copy(a.resume, os.path.join(a.out, f"last_step{step0}.pt"))  # keep each cycle's end
-        print(f"Appending to {a.out} after step {step0} (epoch {epoch0:.3f}); from {a.resume}")
 
-    cfg = ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
-    if a.resume:
-        model, _ = load_checkpoint(a.resume, device)
-        cfg = model.cfg
+def make_loss_fn(args, device) -> BandMatchedLoss | WindowedBandLoss:
+    if args.loss == "band":
+        loss_fn = BandMatchedLoss(
+            args.e_lo,
+            args.e_hi,
+            fermi_weight=args.fermi_weight,
+            huber_delta=args.huber_delta,
+            taper=args.band_taper,
+        )
     else:
-        model = TightBindingModel(cfg).to(device)
+        loss_fn = WindowedBandLoss(args.e_lo, args.e_hi, fermi_weight=args.fermi_weight)
+    return loss_fn.to(device)
+
+
+class EpcTraining:
+    """The electron-phonon coupling side of training (--epc-weight > 0)."""
+
+    def __init__(self, args, model, exclude_z):
+        from gpuq.epc_data import EpcDataset
+
+        self.args = args
+        data_args = dict(
+            basis=model.element_basis,
+            neighbors=model.cfg.neighbors,
+            smearing_ev=args.epc_smearing,
+            mesh=args.epc_mesh,
+            k_spacing=args.epc_k_spacing,
+            max_sc_atoms=args.epc_max_sc_atoms,
+            max_dft_lambda=args.epc_max_dft_lambda,
+            exclude_z=exclude_z,
+        )
+        train = EpcDataset(args.epc_data, "train", **data_args)
+        self.val = EpcDataset(args.epc_data, "val", limit=args.epc_val, **data_args)
+        print(f"EPC: {len(train)} train / {len(self.val)} val (calculation, q) items")
+        self.items = iter(
+            train.loader(
+                workers=min(args.workers, 2), seed=args.seed, q_weighted=args.epc_q_weighted
+            )
+        )
+        self.rng = np.random.default_rng(args.seed)
+        self.gen = torch.Generator().manual_seed(args.seed)
+        self.loss_args = dict(
+            floor=args.epc_floor,
+            robust=args.epc_robust,
+            scale=args.epc_robust_scale,
+            total_weight=args.epc_total_weight,
+            max_lambda=args.epc_max_lambda,
+            unphysical_weight=args.epc_unphysical_weight,
+        )
+
+    def weight(self, progress: float) -> float:
+        """--epc-weight, ramped up linearly over the first --epc-ramp of training."""
+        args = self.args
+        return args.epc_weight * (min(1.0, progress / args.epc_ramp) if args.epc_ramp > 0 else 1.0)
+
+    def term(self, model) -> torch.Tensor | None:
+        """The next (calculation, q)'s EPC loss on some of its modes; None if it fails."""
+        from gpuq.epc import lambda_estimate
+        from gpuq.epc_data import epc_loss, sample_groups
+
+        args = self.args
+        item = next(self.items)
+        modes, groups = sample_groups(item["groups"], args.epc_groups, self.rng)
+        try:
+            out = lambda_estimate(
+                model, item, args.epc_max_k or None, self.gen, modes, detach_fs=args.epc_detach_fs
+            )
+        except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
+            return None
+        loss = epc_loss(out["lambda"], item["lam_dft"][modes], groups, **self.loss_args)
+        return loss if torch.isfinite(loss) else None
+
+    def validate(self, model) -> float:
+        return evaluate_epc(model, self.val, self.loss_args)
+
+
+class Progress:
+    """Fraction of training done: by optimiser steps, or by wall-clock time with --until."""
+
+    def __init__(self, total_steps: int, deadline: float | None):
+        self.total, self.deadline = total_steps, deadline
+        self.step = 0
+        self.t0 = time.time()
+        self.final_val_time = 0.0  # estimate of the final full validation, kept before deadline
+
+    def elapsed(self) -> float:
+        return time.time() - self.t0
+
+    def __call__(self) -> float:
+        if self.deadline is None:
+            return min(self.step, self.total) / self.total
+        budget = max(self.deadline - self.final_val_time - self.t0, 1e-9)
+        return min(1.0, self.elapsed() / budget)
+
+
+class RunLog:
+    """
+    The run's CSV logs, appended to with --append. batches.csv, for live plotting
+    (gpuq-plot-training), has one line per training step and one per validation pass
+    (is_training=0, structures = size of the validation set); log.csv one row per validation.
+    """
+
+    def __init__(self, out: str, append: bool, time0: float):
+        mode = "a" if append else "w"
+        self.time0 = time0  # earlier cycles' training time, with --append
+        # Line-buffered, so readers only ever see whole lines
+        self.batches = open(os.path.join(out, BATCH_LOG), mode, buffering=1)
+        self.log_file = open(os.path.join(out, "log.csv"), mode, newline="")
+        self.log = csv.writer(self.log_file, lineterminator="\n")
+        if not append:
+            self.batches.write(",".join(BATCH_LOG_COLUMNS) + "\n")
+            self.log.writerow(LOG_COLUMNS)
+
+    def batch(self, n_structures: int, is_training: bool, out: dict, lr: float, elapsed: float):
+        vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
+        epc = float(out.get("epc_loss", float("nan")))
+        self.batches.write(
+            f"{n_structures},{int(is_training)},"
+            + ",".join(f"{v:.6g}" for v in vals)
+            + f",{lr:.4g},{epc:.6g},{self.time0 + elapsed:.2f}\n"
+        )
+
+    def row(self, values: list):
+        self.log.writerow(values)
+        self.log_file.flush()
+
+    def close(self):
+        self.batches.close()
+        self.log_file.close()
+
+
+@dataclass
+class Running:
+    """Training metrics summed since the last validation."""
+
+    loss: float = 0.0
+    w1: float = 0.0
+    shifted: float = 0.0  # fraction of k-points whose S fell below overlap_floor
+    epc: float = 0.0
+    n: int = 0
+    n_epc: int = 0
+
+
+class Throughput:
+    """
+    Training structures per second, excluding time spent validating: over the window since the
+    last progress line, and since the last log.csv row.
+    """
+
+    def __init__(self):
+        self.win_structs, self.win_t0 = 0, time.time()
+        self.row_structs, self.row_time = 0, 0.0
+
+    def end_window(self) -> float:
+        dt = time.time() - self.win_t0
+        sps = self.win_structs / max(dt, 1e-9)
+        self.row_structs, self.row_time = self.row_structs + self.win_structs, self.row_time + dt
+        self.win_structs, self.win_t0 = 0, time.time()
+        return sps
+
+    def end_row(self) -> float:
+        sps = self.row_structs / max(self.row_time, 1e-9)
+        self.row_structs, self.row_time = 0, 0.0
+        self.win_t0 = time.time()  # don't count the validation pass
+        return sps
+
+
+def batch_loss(model, batch, loss_fn, args) -> tuple[torch.Tensor, dict, float]:
+    """
+    The batch's band loss terms, with the overlap penalty added to out["loss"] (it keeps every S
+    comfortably positive definite, 2 x the hard floor). Also the TB eigenvalues and the fraction
+    of k-points whose S fell below the floor.
+    """
+    if args.band_offset == "count":
+        batch["n_valence"] = model.valence_electrons(batch)
+    eps, aux = model(batch, return_aux=True)
+    out = loss_fn(eps, batch)
+    shifted = 0.0
+    if "overlap_min_eig" in aux:
+        lam = aux["overlap_min_eig"]
+        lam = lam[torch.isfinite(lam)]  # real k-points only
+        floor = model.cfg.overlap_floor
+        out["loss"] = out["loss"] + args.overlap_penalty * (2 * floor - lam).clamp(min=0).mean()
+        shifted = float((lam < floor).float().mean())
+    return eps, out, shifted
+
+
+def main():
+    args = build_parser().parse_args()
+
+    torch.manual_seed(args.seed)
+    device = setup_device()
+    os.makedirs(args.out, exist_ok=True)
+    # --append: carry the earlier cycles' counters on (offsets added to everything logged)
+    prev = {"step": 0, "epoch": 0.0, "time": 0.0, "best": float("inf")}
+    if args.append:
+        prev = previous_run(args.out, args.epc_weight)
+        args.resume = args.resume or os.path.join(args.out, "last.pt")
+        # keep each cycle's end
+        shutil.copy(args.resume, os.path.join(args.out, f"last_step{prev['step']}.pt"))
+        print(
+            f"Appending to {args.out} after step {prev['step']} (epoch {prev['epoch']:.3f}); "
+            f"from {args.resume}"
+        )
+
+    if args.resume:
+        model, _ = load_checkpoint(args.resume, device)
+    else:
+        model = TightBindingModel(
+            ModelConfig(**{f: getattr(args, f) for f in ModelConfig().to_dict()})
+        )
+        model = model.to(device)
+    cfg = model.cfg
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
 
-    exclude = F_BLOCK if a.exclude_f_block else None
-    train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude, max_k=a.max_k)
-    val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
+    exclude = F_BLOCK if args.exclude_f_block else None
+    data_args = dict(exclude_z=exclude, max_k=args.max_k)
+    train_ds = BandDataset(args.data, "train", limit=args.limit, **data_args)
+    val_ds = BandDataset(args.data, "val", resample_k=False, **data_args)
+    # A random (not size-sorted) subset, so periodic validation represents the whole population
+    val_sub = BandDataset(
+        args.data, "val", limit=args.val_structures, resample_k=False, **data_args
+    )
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
         neighbors=cfg.neighbors,
         basis=model.element_basis,
-        batch_size=a.batch_size,
-        workers=a.workers,
+        batch_size=args.batch_size,
+        workers=args.workers,
     )
-    train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
+    train_dl = make_loader(train_ds, shuffle=True, seed=args.seed, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)
-    # A random (not size-sorted) subset, so periodic validation represents the whole population
-    val_sub = BandDataset(
-        a.data, "val", limit=a.val_structures, exclude_z=exclude, max_k=a.max_k, resample_k=False
-    )
     val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
     print(f"Batches/epoch: {len(train_dl)}")
 
-    epc_on = a.epc_weight > 0
-    if epc_on:
-        from gpuq.epc import lambda_estimate
-        from gpuq.epc_data import EpcDataset, epc_loss, sample_groups
-
-        epc_args = dict(
-            basis=model.element_basis,
-            neighbors=cfg.neighbors,
-            smearing_ev=a.epc_smearing,
-            mesh=a.epc_mesh,
-            k_spacing=a.epc_k_spacing,
-            max_sc_atoms=a.epc_max_sc_atoms,
-            max_dft_lambda=a.epc_max_dft_lambda,
-            exclude_z=exclude,
-        )
-        epc_train = EpcDataset(a.epc_data, "train", **epc_args)
-        epc_val = EpcDataset(a.epc_data, "val", limit=a.epc_val, **epc_args)
-        print(f"EPC: {len(epc_train)} train / {len(epc_val)} val (calculation, q) items")
-        epc_iter = iter(
-            epc_train.loader(workers=min(a.workers, 2), seed=a.seed, q_weighted=a.epc_q_weighted)
-        )
-        epc_rng = np.random.default_rng(a.seed)
-        epc_gen = torch.Generator().manual_seed(a.seed)
-    epc_loss_args = dict(
-        floor=a.epc_floor,
-        robust=a.epc_robust,
-        scale=a.epc_robust_scale,
-        total_weight=a.epc_total_weight,
-        max_lambda=a.epc_max_lambda,
-        unphysical_weight=a.epc_unphysical_weight,
-    )
-
-    def epc_term():
-        """One (calculation, q)'s EPC loss on some of its modes; None if it fails."""
-        item = next(epc_iter)
-        modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
-        try:
-            out = lambda_estimate(
-                model, item, a.epc_max_k or None, epc_gen, modes, detach_fs=a.epc_detach_fs
-            )
-            lam = out["lambda"]
-        except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
-            return None
-        loss = epc_loss(lam, item["lam_dft"][modes], groups, **epc_loss_args)
-        return loss if torch.isfinite(loss) else None
-
-    if a.loss == "band":
-        loss_fn = BandMatchedLoss(
-            a.e_lo,
-            a.e_hi,
-            fermi_weight=a.fermi_weight,
-            huber_delta=a.huber_delta,
-            taper=a.band_taper,
-        ).to(device)
-    else:
-        loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
-    total = int(a.epochs * len(train_dl))
-    step, best = 0, best0
-    t0 = time.time()
-    deadline = parse_deadline(a.until).timestamp() if a.until else None
+    epc = EpcTraining(args, model, exclude) if args.epc_weight > 0 else None
+    loss_fn = make_loss_fn(args, device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    deadline = parse_deadline(args.until).timestamp() if args.until else None
     if deadline is not None:
         print(f"Training until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")
-    final_val_time = 0.0  # estimate of the final full validation, scaled from the subset
-
-    def epc_weight() -> float:
-        """--epc-weight, ramped up linearly over the first --epc-ramp of training."""
-        return a.epc_weight * (min(1.0, progress() / a.epc_ramp) if a.epc_ramp > 0 else 1.0)
-
-    def progress() -> float:
-        """Fraction of training done: by steps, or by wall-clock time with --until."""
-        if deadline is None:
-            return min(step, total) / total
-        return min(1.0, (time.time() - t0) / max(deadline - final_val_time - t0, 1e-9))
-
+    progress = Progress(int(args.epochs * len(train_dl)), deadline)
+    # warm-up, then a cosine over progress() (steps, or wall-clock time with --until)
     sched = torch.optim.lr_scheduler.LambdaLR(
-        opt,
-        lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * progress())),
+        opt, lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (1 + math.cos(math.pi * progress()))
     )
-
-    # Per-batch log for live plotting (gpuq-plot-training): one line per training step, and
-    # one per validation pass (is_training=0, structures = size of the validation set).
-    # Line-buffered, so readers only ever see whole lines.
-    batch_log = open(os.path.join(a.out, BATCH_LOG), "a" if a.append else "w", buffering=1)
-    if not a.append:
-        batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
-
-    def log_batch(n_structures, is_training, out, lr):
-        vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
-        epc = float(out.get("epc_loss", float("nan")))
-        batch_log.write(
-            f"{n_structures},{int(is_training)},"
-            + ",".join(f"{v:.6g}" for v in vals)
-            + f",{lr:.4g},{epc:.6g},{time0 + time.time() - t0:.2f}\n"
-        )
-
-    log_path = os.path.join(a.out, "log.csv")
-    log_file = open(log_path, "a" if a.append else "w", newline="")
-    log = csv.writer(log_file, lineterminator="\n")
-    if not a.append:
-        log.writerow(LOG_COLUMNS)
+    run_log = RunLog(args.out, args.append, prev["time"])
 
     def save(name, extra=None):
         torch.save(
             {
                 "model": model.state_dict(),
                 "model_config": cfg.to_dict(),
-                "args": vars(a),
-                "step": step0 + step,
+                "args": vars(args),
+                "step": prev["step"] + progress.step,
                 **(extra or {}),
             },
-            os.path.join(a.out, name),
+            os.path.join(args.out, name),
         )
 
-    run_loss = run_w1 = run_epc = 0.0
-    run_n = n_skipped = run_epc_n = 0
-    run_shifted = 0.0
-    # throughput in training structures per second, excluding time spent validating:
-    # win_* since the last progress line, csv_* since the last log.csv row
-    win_structs, win_t0 = 0, time.time()
-    csv_structs, csv_time = 0, 0.0
+    def validate(finished: bool) -> dict:
+        """Validate (on the whole of val when finished, else the subset) and log it."""
+        t_val = time.time()
+        loader, n_val = (val_dl, len(val_ds)) if finished else (val_sub_dl, len(val_sub))
+        v = evaluate(model, loader, loss_fn, device, count_offset=args.band_offset == "count")
+        band_val_time = time.time() - t_val
+        v["epc_loss"] = epc.validate(model) if epc else math.nan
+        lr = sched.get_last_lr()[0]
+        run_log.batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, lr, progress.elapsed())
+        if not finished:  # budget the full validation (+20%) before the deadline
+            progress.final_val_time = 1.2 * (
+                band_val_time * len(val_ds) / len(val_sub) + (time.time() - t_val - band_val_time)
+            )
+        print(
+            f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
+            f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
+            f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
+            f"(offset counted {v['counted']:.0%})" + (f" epc {v['epc_loss']:.4f}" if epc else ""),
+            flush=True,
+        )
+        return v
+
+    best = prev["best"]
+    running, throughput, n_skipped = Running(), Throughput(), 0
     model.train()
     while progress() < 1:
         for batch in train_dl:
             batch = to_device(batch, device)
-            if a.band_offset == "count":
-                batch["n_valence"] = model.valence_electrons(batch)
             try:
-                eps, aux = model(batch, return_aux=True)
-                out = loss_fn(eps, batch)
-                if "overlap_min_eig" in aux:
-                    # keep every S comfortably positive definite (2 x the hard floor)
-                    lam = aux["overlap_min_eig"]
-                    lam = lam[torch.isfinite(lam)]  # real k-points only
-                    gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
-                    out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
-                    run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
-                if epc_on and step % a.epc_every == 0:
-                    epc = epc_term()
-                    if epc is not None:
-                        out["loss"] = out["loss"] + epc_weight() * epc
-                        out["epc_loss"] = epc.detach()
+                eps, out, shifted = batch_loss(model, batch, loss_fn, args)
+                if epc and progress.step % args.epc_every == 0:
+                    epc_loss = epc.term(model)
+                    if epc_loss is not None:
+                        out["loss"] = out["loss"] + epc.weight(progress()) * epc_loss
+                        out["epc_loss"] = epc_loss.detach()
             except torch.linalg.LinAlgError:
                 n_skipped += 1
                 continue
@@ -577,96 +763,70 @@ def main():
                 continue
             opt.zero_grad(set_to_none=True)
             out["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             opt.step()
             sched.step()
-            step += 1
-            run_loss += out["loss"].item()
-            run_w1 += float(out["w1"].mean())
-            run_n += 1
+            progress.step += 1
+            step, lr = progress.step, sched.get_last_lr()[0]
+
+            running.loss += out["loss"].item()
+            running.w1 += float(out["w1"].mean())
+            running.shifted += shifted
+            running.n += 1
             if "epc_loss" in out:
-                run_epc += float(out["epc_loss"])
-                run_epc_n += 1
-            win_structs += len(batch["n_atoms"])
+                running.epc += float(out["epc_loss"])
+                running.n_epc += 1
+            n_structures = len(batch["n_atoms"])
+            throughput.win_structs += n_structures
             bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
             out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
-            log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
+            run_log.batch(n_structures, True, out, lr, progress.elapsed())
             finished = progress() >= 1
+            validating = step % args.eval_every == 0 or finished
 
-            if step % 100 == 0 or step % a.eval_every == 0 or finished:
-                dt = time.time() - win_t0
-                sps = win_structs / max(dt, 1e-9)
-                csv_structs, csv_time = csv_structs + win_structs, csv_time + dt
-                win_structs, win_t0 = 0, time.time()
+            if step % 100 == 0 or validating:
+                sps = throughput.end_window()
             if step % 100 == 0:
+                peak = torch.cuda.max_memory_allocated() if device.type == "cuda" else 0
                 print(
-                    (f"step {step}/{total} " if deadline is None else f"step {step} ")
+                    (f"step {step}/{progress.total} " if deadline is None else f"step {step} ")
                     + f"({progress():.1%}) ep {step / len(train_dl):.2f} "
-                    f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
-                    f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
-                    f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
-                    + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
-                    + (f" epc {run_epc / max(run_epc_n, 1):.4f}" if epc_on else "")
+                    f"loss {running.loss / running.n:.4f} w1 {running.w1 / running.n:.4f} eV "
+                    f"lr {lr:.2e} {progress.elapsed():.0f}s sps {sps:.0f} peak {peak / 2**30:.1f}GiB"
+                    + (f" S<floor {running.shifted / running.n:.1%}" if cfg.overlap else "")
+                    + (f" epc {running.epc / max(running.n_epc, 1):.4f}" if epc else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
                 )
-            if step % a.eval_every == 0 or finished:
-                t_val = time.time()
-                v = evaluate(
-                    model,
-                    val_dl if finished else val_sub_dl,
-                    loss_fn,
-                    device,
-                    count_offset=a.band_offset == "count",
-                )
-                n_val = len(val_ds) if finished else len(val_sub)
-                band_val_time = time.time() - t_val
-                v["epc_loss"] = evaluate_epc(model, epc_val, epc_loss_args) if epc_on else math.nan
-                log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
-                if not finished:  # budget the full validation (+20%) before the deadline
-                    final_val_time = 1.2 * (
-                        band_val_time * len(val_ds) / len(val_sub)
-                        + (time.time() - t_val - band_val_time)
-                    )
-                print(
-                    f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
-                    f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
-                    f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
-                    f"(offset counted {v['counted']:.0%})"
-                    + (f" epc {v['epc_loss']:.4f}" if epc_on else ""),
-                    flush=True,
-                )
-                log.writerow(
+            if validating:
+                v = validate(finished)
+                run_log.row(
                     [
-                        step0 + step,
-                        f"{epoch0 + step / len(train_dl):.3f}",
-                        f"{time0 + time.time() - t0:.0f}",
-                        f"{sched.get_last_lr()[0]:.3e}",
-                        f"{run_loss / run_n:.5f}",
-                        f"{run_w1 / run_n:.5f}",
+                        prev["step"] + step,
+                        f"{prev['epoch'] + step / len(train_dl):.3f}",
+                        f"{prev['time'] + progress.elapsed():.0f}",
+                        f"{lr:.3e}",
+                        f"{running.loss / running.n:.5f}",
+                        f"{running.w1 / running.n:.5f}",
                         f"{v['loss']:.5f}",
                         f"{v['w1']:.5f}",
                         f"{v['w1_fermi']:.5f}",
-                        f"{csv_structs / max(csv_time, 1e-9):.1f}",
+                        f"{throughput.end_row():.1f}",
                         f"{v['band_mae']:.5f}",
                         f"{v['band_rmse']:.5f}",
                         f"{v['epc_loss']:.5f}",
                     ]
                 )
-                log_file.flush()
-                run_loss = run_w1 = run_shifted = run_epc = 0.0
-                run_n = csv_structs = run_epc_n = 0
-                csv_time = 0.0
-                win_t0 = time.time()  # don't count the validation pass
+                running = Running()
                 save("last.pt", {"val": v})
-                total_val = v["loss"] + (a.epc_weight * v["epc_loss"] if epc_on else 0.0)
+                total_val = v["loss"] + (args.epc_weight * v["epc_loss"] if epc else 0.0)
                 if total_val < best:
                     best = total_val
                     save("best.pt", {"val": v})
             if finished:
                 break
-    batch_log.close()
-    print(f"Done: best val loss {best:.4f}; checkpoints in {a.out}")
+    run_log.close()
+    print(f"Done: best val loss {best:.4f}; checkpoints in {args.out}")
 
 
 if __name__ == "__main__":
