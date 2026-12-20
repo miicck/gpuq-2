@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -403,6 +404,191 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def make_loss_fn(a, device) -> BandMatchedLoss | WindowedBandLoss:
+    if a.loss == "band":
+        loss_fn = BandMatchedLoss(
+            a.e_lo,
+            a.e_hi,
+            fermi_weight=a.fermi_weight,
+            huber_delta=a.huber_delta,
+            taper=a.band_taper,
+        )
+    else:
+        loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight)
+    return loss_fn.to(device)
+
+
+class EpcTraining:
+    """The electron-phonon coupling side of training (--epc-weight > 0)."""
+
+    def __init__(self, a, model, exclude_z):
+        from gpuq.epc_data import EpcDataset
+
+        self.a = a
+        data_args = dict(
+            basis=model.element_basis,
+            neighbors=model.cfg.neighbors,
+            smearing_ev=a.epc_smearing,
+            mesh=a.epc_mesh,
+            k_spacing=a.epc_k_spacing,
+            max_sc_atoms=a.epc_max_sc_atoms,
+            max_dft_lambda=a.epc_max_dft_lambda,
+            exclude_z=exclude_z,
+        )
+        train = EpcDataset(a.epc_data, "train", **data_args)
+        self.val = EpcDataset(a.epc_data, "val", limit=a.epc_val, **data_args)
+        print(f"EPC: {len(train)} train / {len(self.val)} val (calculation, q) items")
+        self.items = iter(
+            train.loader(workers=min(a.workers, 2), seed=a.seed, q_weighted=a.epc_q_weighted)
+        )
+        self.rng = np.random.default_rng(a.seed)
+        self.gen = torch.Generator().manual_seed(a.seed)
+        self.loss_args = dict(
+            floor=a.epc_floor,
+            robust=a.epc_robust,
+            scale=a.epc_robust_scale,
+            total_weight=a.epc_total_weight,
+            max_lambda=a.epc_max_lambda,
+            unphysical_weight=a.epc_unphysical_weight,
+        )
+
+    def weight(self, progress: float) -> float:
+        """--epc-weight, ramped up linearly over the first --epc-ramp of training."""
+        a = self.a
+        return a.epc_weight * (min(1.0, progress / a.epc_ramp) if a.epc_ramp > 0 else 1.0)
+
+    def term(self, model) -> torch.Tensor | None:
+        """The next (calculation, q)'s EPC loss on some of its modes; None if it fails."""
+        from gpuq.epc import lambda_estimate
+        from gpuq.epc_data import epc_loss, sample_groups
+
+        a = self.a
+        item = next(self.items)
+        modes, groups = sample_groups(item["groups"], a.epc_groups, self.rng)
+        try:
+            out = lambda_estimate(
+                model, item, a.epc_max_k or None, self.gen, modes, detach_fs=a.epc_detach_fs
+            )
+        except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
+            return None
+        loss = epc_loss(out["lambda"], item["lam_dft"][modes], groups, **self.loss_args)
+        return loss if torch.isfinite(loss) else None
+
+    def validate(self, model) -> float:
+        return evaluate_epc(model, self.val, self.loss_args)
+
+
+class Progress:
+    """Fraction of training done: by optimiser steps, or by wall-clock time with --until."""
+
+    def __init__(self, total_steps: int, deadline: float | None):
+        self.total, self.deadline = total_steps, deadline
+        self.step = 0
+        self.t0 = time.time()
+        self.final_val_time = 0.0  # estimate of the final full validation, kept before deadline
+
+    def elapsed(self) -> float:
+        return time.time() - self.t0
+
+    def __call__(self) -> float:
+        if self.deadline is None:
+            return min(self.step, self.total) / self.total
+        budget = max(self.deadline - self.final_val_time - self.t0, 1e-9)
+        return min(1.0, self.elapsed() / budget)
+
+
+class RunLog:
+    """
+    The run's CSV logs, appended to with --append. batches.csv, for live plotting
+    (gpuq-plot-training), has one line per training step and one per validation pass
+    (is_training=0, structures = size of the validation set); log.csv one row per validation.
+    """
+
+    def __init__(self, out: str, append: bool, time0: float):
+        mode = "a" if append else "w"
+        self.time0 = time0  # earlier cycles' training time, with --append
+        # Line-buffered, so readers only ever see whole lines
+        self.batches = open(os.path.join(out, BATCH_LOG), mode, buffering=1)
+        self.log_file = open(os.path.join(out, "log.csv"), mode, newline="")
+        self.log = csv.writer(self.log_file, lineterminator="\n")
+        if not append:
+            self.batches.write(",".join(BATCH_LOG_COLUMNS) + "\n")
+            self.log.writerow(LOG_COLUMNS)
+
+    def batch(self, n_structures: int, is_training: bool, out: dict, lr: float, elapsed: float):
+        vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
+        epc = float(out.get("epc_loss", float("nan")))
+        self.batches.write(
+            f"{n_structures},{int(is_training)},"
+            + ",".join(f"{v:.6g}" for v in vals)
+            + f",{lr:.4g},{epc:.6g},{self.time0 + elapsed:.2f}\n"
+        )
+
+    def row(self, values: list):
+        self.log.writerow(values)
+        self.log_file.flush()
+
+    def close(self):
+        self.batches.close()
+        self.log_file.close()
+
+
+@dataclass
+class Running:
+    """Training metrics summed since the last validation."""
+
+    loss: float = 0.0
+    w1: float = 0.0
+    shifted: float = 0.0  # fraction of k-points whose S fell below overlap_floor
+    epc: float = 0.0
+    n: int = 0
+    n_epc: int = 0
+
+
+class Throughput:
+    """
+    Training structures per second, excluding time spent validating: over the window since the
+    last progress line, and since the last log.csv row.
+    """
+
+    def __init__(self):
+        self.win_structs, self.win_t0 = 0, time.time()
+        self.row_structs, self.row_time = 0, 0.0
+
+    def end_window(self) -> float:
+        dt = time.time() - self.win_t0
+        sps = self.win_structs / max(dt, 1e-9)
+        self.row_structs, self.row_time = self.row_structs + self.win_structs, self.row_time + dt
+        self.win_structs, self.win_t0 = 0, time.time()
+        return sps
+
+    def end_row(self) -> float:
+        sps = self.row_structs / max(self.row_time, 1e-9)
+        self.row_structs, self.row_time = 0, 0.0
+        self.win_t0 = time.time()  # don't count the validation pass
+        return sps
+
+
+def batch_loss(model, batch, loss_fn, a) -> tuple[torch.Tensor, dict, float]:
+    """
+    The batch's band loss terms, with the overlap penalty added to out["loss"] (it keeps every S
+    comfortably positive definite, 2 x the hard floor). Also the TB eigenvalues and the fraction
+    of k-points whose S fell below the floor.
+    """
+    if a.band_offset == "count":
+        batch["n_valence"] = model.valence_electrons(batch)
+    eps, aux = model(batch, return_aux=True)
+    out = loss_fn(eps, batch)
+    shifted = 0.0
+    if "overlap_min_eig" in aux:
+        lam = aux["overlap_min_eig"]
+        lam = lam[torch.isfinite(lam)]  # real k-points only
+        floor = model.cfg.overlap_floor
+        out["loss"] = out["loss"] + a.overlap_penalty * (2 * floor - lam).clamp(min=0).mean()
+        shifted = float((lam < floor).float().mean())
+    return eps, out, shifted
+
+
 def main():
     a = build_parser().parse_args()
 
@@ -410,25 +596,33 @@ def main():
     device = setup_device()
     os.makedirs(a.out, exist_ok=True)
     # --append: carry the earlier cycles' counters on (offsets added to everything logged)
-    step0, epoch0, time0, best0 = 0, 0.0, 0.0, float("inf")
+    prev = {"step": 0, "epoch": 0.0, "time": 0.0, "best": float("inf")}
     if a.append:
         prev = previous_run(a.out, a.epc_weight)
-        step0, epoch0, time0, best0 = prev["step"], prev["epoch"], prev["time"], prev["best"]
         a.resume = a.resume or os.path.join(a.out, "last.pt")
-        shutil.copy(a.resume, os.path.join(a.out, f"last_step{step0}.pt"))  # keep each cycle's end
-        print(f"Appending to {a.out} after step {step0} (epoch {epoch0:.3f}); from {a.resume}")
+        # keep each cycle's end
+        shutil.copy(a.resume, os.path.join(a.out, f"last_step{prev['step']}.pt"))
+        print(
+            f"Appending to {a.out} after step {prev['step']} (epoch {prev['epoch']:.3f}); "
+            f"from {a.resume}"
+        )
 
-    cfg = ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
     if a.resume:
         model, _ = load_checkpoint(a.resume, device)
-        cfg = model.cfg
     else:
-        model = TightBindingModel(cfg).to(device)
+        model = TightBindingModel(
+            ModelConfig(**{f: getattr(a, f) for f in ModelConfig().to_dict()})
+        )
+        model = model.to(device)
+    cfg = model.cfg
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
 
     exclude = F_BLOCK if a.exclude_f_block else None
-    train_ds = BandDataset(a.data, "train", limit=a.limit, exclude_z=exclude, max_k=a.max_k)
-    val_ds = BandDataset(a.data, "val", exclude_z=exclude, max_k=a.max_k, resample_k=False)
+    data_args = dict(exclude_z=exclude, max_k=a.max_k)
+    train_ds = BandDataset(a.data, "train", limit=a.limit, **data_args)
+    val_ds = BandDataset(a.data, "val", resample_k=False, **data_args)
+    # A random (not size-sorted) subset, so periodic validation represents the whole population
+    val_sub = BandDataset(a.data, "val", limit=a.val_structures, resample_k=False, **data_args)
     print(f"Data: {len(train_ds)} train / {len(val_ds)} val structures")
     loader_args = dict(
         neighbors=cfg.neighbors,
@@ -438,114 +632,21 @@ def main():
     )
     train_dl = make_loader(train_ds, shuffle=True, seed=a.seed, **loader_args)
     val_dl = make_loader(val_ds, shuffle=False, **loader_args)
-    # A random (not size-sorted) subset, so periodic validation represents the whole population
-    val_sub = BandDataset(
-        a.data, "val", limit=a.val_structures, exclude_z=exclude, max_k=a.max_k, resample_k=False
-    )
     val_sub_dl = make_loader(val_sub, shuffle=False, **loader_args)
     print(f"Batches/epoch: {len(train_dl)}")
 
-    epc_on = a.epc_weight > 0
-    if epc_on:
-        from gpuq.epc import lambda_estimate
-        from gpuq.epc_data import EpcDataset, epc_loss, sample_groups
-
-        epc_args = dict(
-            basis=model.element_basis,
-            neighbors=cfg.neighbors,
-            smearing_ev=a.epc_smearing,
-            mesh=a.epc_mesh,
-            k_spacing=a.epc_k_spacing,
-            max_sc_atoms=a.epc_max_sc_atoms,
-            max_dft_lambda=a.epc_max_dft_lambda,
-            exclude_z=exclude,
-        )
-        epc_train = EpcDataset(a.epc_data, "train", **epc_args)
-        epc_val = EpcDataset(a.epc_data, "val", limit=a.epc_val, **epc_args)
-        print(f"EPC: {len(epc_train)} train / {len(epc_val)} val (calculation, q) items")
-        epc_iter = iter(
-            epc_train.loader(workers=min(a.workers, 2), seed=a.seed, q_weighted=a.epc_q_weighted)
-        )
-        epc_rng = np.random.default_rng(a.seed)
-        epc_gen = torch.Generator().manual_seed(a.seed)
-    epc_loss_args = dict(
-        floor=a.epc_floor,
-        robust=a.epc_robust,
-        scale=a.epc_robust_scale,
-        total_weight=a.epc_total_weight,
-        max_lambda=a.epc_max_lambda,
-        unphysical_weight=a.epc_unphysical_weight,
-    )
-
-    def epc_term():
-        """One (calculation, q)'s EPC loss on some of its modes; None if it fails."""
-        item = next(epc_iter)
-        modes, groups = sample_groups(item["groups"], a.epc_groups, epc_rng)
-        try:
-            out = lambda_estimate(
-                model, item, a.epc_max_k or None, epc_gen, modes, detach_fs=a.epc_detach_fs
-            )
-            lam = out["lambda"]
-        except (torch.linalg.LinAlgError, ValueError):  # e.g. electrons don't fit the bands
-            return None
-        loss = epc_loss(lam, item["lam_dft"][modes], groups, **epc_loss_args)
-        return loss if torch.isfinite(loss) else None
-
-    if a.loss == "band":
-        loss_fn = BandMatchedLoss(
-            a.e_lo,
-            a.e_hi,
-            fermi_weight=a.fermi_weight,
-            huber_delta=a.huber_delta,
-            taper=a.band_taper,
-        ).to(device)
-    else:
-        loss_fn = WindowedBandLoss(a.e_lo, a.e_hi, fermi_weight=a.fermi_weight).to(device)
+    epc = EpcTraining(a, model, exclude) if a.epc_weight > 0 else None
+    loss_fn = make_loss_fn(a, device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
-    total = int(a.epochs * len(train_dl))
-    step, best = 0, best0
-    t0 = time.time()
     deadline = parse_deadline(a.until).timestamp() if a.until else None
     if deadline is not None:
         print(f"Training until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")
-    final_val_time = 0.0  # estimate of the final full validation, scaled from the subset
-
-    def epc_weight() -> float:
-        """--epc-weight, ramped up linearly over the first --epc-ramp of training."""
-        return a.epc_weight * (min(1.0, progress() / a.epc_ramp) if a.epc_ramp > 0 else 1.0)
-
-    def progress() -> float:
-        """Fraction of training done: by steps, or by wall-clock time with --until."""
-        if deadline is None:
-            return min(step, total) / total
-        return min(1.0, (time.time() - t0) / max(deadline - final_val_time - t0, 1e-9))
-
+    progress = Progress(int(a.epochs * len(train_dl)), deadline)
+    # warm-up, then a cosine over progress() (steps, or wall-clock time with --until)
     sched = torch.optim.lr_scheduler.LambdaLR(
-        opt,
-        lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * progress())),
+        opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * progress()))
     )
-
-    # Per-batch log for live plotting (gpuq-plot-training): one line per training step, and
-    # one per validation pass (is_training=0, structures = size of the validation set).
-    # Line-buffered, so readers only ever see whole lines.
-    batch_log = open(os.path.join(a.out, BATCH_LOG), "a" if a.append else "w", buffering=1)
-    if not a.append:
-        batch_log.write(",".join(BATCH_LOG_COLUMNS) + "\n")
-
-    def log_batch(n_structures, is_training, out, lr):
-        vals = [float(torch.nanmean(out[k].detach().float())) for k in BATCH_LOG_COLUMNS[2:7]]
-        epc = float(out.get("epc_loss", float("nan")))
-        batch_log.write(
-            f"{n_structures},{int(is_training)},"
-            + ",".join(f"{v:.6g}" for v in vals)
-            + f",{lr:.4g},{epc:.6g},{time0 + time.time() - t0:.2f}\n"
-        )
-
-    log_path = os.path.join(a.out, "log.csv")
-    log_file = open(log_path, "a" if a.append else "w", newline="")
-    log = csv.writer(log_file, lineterminator="\n")
-    if not a.append:
-        log.writerow(LOG_COLUMNS)
+    run_log = RunLog(a.out, a.append, prev["time"])
 
     def save(name, extra=None):
         torch.save(
@@ -553,40 +654,47 @@ def main():
                 "model": model.state_dict(),
                 "model_config": cfg.to_dict(),
                 "args": vars(a),
-                "step": step0 + step,
+                "step": prev["step"] + progress.step,
                 **(extra or {}),
             },
             os.path.join(a.out, name),
         )
 
-    run_loss = run_w1 = run_epc = 0.0
-    run_n = n_skipped = run_epc_n = 0
-    run_shifted = 0.0
-    # throughput in training structures per second, excluding time spent validating:
-    # win_* since the last progress line, csv_* since the last log.csv row
-    win_structs, win_t0 = 0, time.time()
-    csv_structs, csv_time = 0, 0.0
+    def validate(finished: bool) -> dict:
+        """Validate (on the whole of val when finished, else the subset) and log it."""
+        t_val = time.time()
+        loader, n_val = (val_dl, len(val_ds)) if finished else (val_sub_dl, len(val_sub))
+        v = evaluate(model, loader, loss_fn, device, count_offset=a.band_offset == "count")
+        band_val_time = time.time() - t_val
+        v["epc_loss"] = epc.validate(model) if epc else math.nan
+        lr = sched.get_last_lr()[0]
+        run_log.batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, lr, progress.elapsed())
+        if not finished:  # budget the full validation (+20%) before the deadline
+            progress.final_val_time = 1.2 * (
+                band_val_time * len(val_ds) / len(val_sub) + (time.time() - t_val - band_val_time)
+            )
+        print(
+            f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
+            f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
+            f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
+            f"(offset counted {v['counted']:.0%})" + (f" epc {v['epc_loss']:.4f}" if epc else ""),
+            flush=True,
+        )
+        return v
+
+    best = prev["best"]
+    running, throughput, n_skipped = Running(), Throughput(), 0
     model.train()
     while progress() < 1:
         for batch in train_dl:
             batch = to_device(batch, device)
-            if a.band_offset == "count":
-                batch["n_valence"] = model.valence_electrons(batch)
             try:
-                eps, aux = model(batch, return_aux=True)
-                out = loss_fn(eps, batch)
-                if "overlap_min_eig" in aux:
-                    # keep every S comfortably positive definite (2 x the hard floor)
-                    lam = aux["overlap_min_eig"]
-                    lam = lam[torch.isfinite(lam)]  # real k-points only
-                    gap = (2 * model.cfg.overlap_floor - lam).clamp(min=0)
-                    out["loss"] = out["loss"] + a.overlap_penalty * gap.mean()
-                    run_shifted += float((lam < model.cfg.overlap_floor).float().mean())
-                if epc_on and step % a.epc_every == 0:
-                    epc = epc_term()
-                    if epc is not None:
-                        out["loss"] = out["loss"] + epc_weight() * epc
-                        out["epc_loss"] = epc.detach()
+                eps, out, shifted = batch_loss(model, batch, loss_fn, a)
+                if epc and progress.step % a.epc_every == 0:
+                    epc_loss = epc.term(model)
+                    if epc_loss is not None:
+                        out["loss"] = out["loss"] + epc.weight(progress()) * epc_loss
+                        out["epc_loss"] = epc_loss.detach()
             except torch.linalg.LinAlgError:
                 n_skipped += 1
                 continue
@@ -598,92 +706,66 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
             opt.step()
             sched.step()
-            step += 1
-            run_loss += out["loss"].item()
-            run_w1 += float(out["w1"].mean())
-            run_n += 1
+            progress.step += 1
+            step, lr = progress.step, sched.get_last_lr()[0]
+
+            running.loss += out["loss"].item()
+            running.w1 += float(out["w1"].mean())
+            running.shifted += shifted
+            running.n += 1
             if "epc_loss" in out:
-                run_epc += float(out["epc_loss"])
-                run_epc_n += 1
-            win_structs += len(batch["n_atoms"])
+                running.epc += float(out["epc_loss"])
+                running.n_epc += 1
+            n_structures = len(batch["n_atoms"])
+            throughput.win_structs += n_structures
             bm = band_matched_error(eps, batch, e_lo=loss_fn.e_lo)
             out["band_mae"], out["band_rmse"] = bm["mae"], bm["rmse"]
-            log_batch(len(batch["n_atoms"]), True, out, sched.get_last_lr()[0])
+            run_log.batch(n_structures, True, out, lr, progress.elapsed())
             finished = progress() >= 1
+            validating = step % a.eval_every == 0 or finished
 
-            if step % 100 == 0 or step % a.eval_every == 0 or finished:
-                dt = time.time() - win_t0
-                sps = win_structs / max(dt, 1e-9)
-                csv_structs, csv_time = csv_structs + win_structs, csv_time + dt
-                win_structs, win_t0 = 0, time.time()
+            if step % 100 == 0 or validating:
+                sps = throughput.end_window()
             if step % 100 == 0:
+                peak = torch.cuda.max_memory_allocated() if device.type == "cuda" else 0
                 print(
-                    (f"step {step}/{total} " if deadline is None else f"step {step} ")
+                    (f"step {step}/{progress.total} " if deadline is None else f"step {step} ")
                     + f"({progress():.1%}) ep {step / len(train_dl):.2f} "
-                    f"loss {run_loss / run_n:.4f} w1 {run_w1 / run_n:.4f} eV "
-                    f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s sps {sps:.0f} "
-                    f"peak {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 0:.1f}GiB"
-                    + (f" S<floor {run_shifted / run_n:.1%}" if model.cfg.overlap else "")
-                    + (f" epc {run_epc / max(run_epc_n, 1):.4f}" if epc_on else "")
+                    f"loss {running.loss / running.n:.4f} w1 {running.w1 / running.n:.4f} eV "
+                    f"lr {lr:.2e} {progress.elapsed():.0f}s sps {sps:.0f} peak {peak / 2**30:.1f}GiB"
+                    + (f" S<floor {running.shifted / running.n:.1%}" if cfg.overlap else "")
+                    + (f" epc {running.epc / max(running.n_epc, 1):.4f}" if epc else "")
                     + (f" (skipped {n_skipped})" if n_skipped else ""),
                     flush=True,
                 )
-            if step % a.eval_every == 0 or finished:
-                t_val = time.time()
-                v = evaluate(
-                    model,
-                    val_dl if finished else val_sub_dl,
-                    loss_fn,
-                    device,
-                    count_offset=a.band_offset == "count",
-                )
-                n_val = len(val_ds) if finished else len(val_sub)
-                band_val_time = time.time() - t_val
-                v["epc_loss"] = evaluate_epc(model, epc_val, epc_loss_args) if epc_on else math.nan
-                log_batch(n_val, False, {k: torch.tensor(v[k]) for k in v}, sched.get_last_lr()[0])
-                if not finished:  # budget the full validation (+20%) before the deadline
-                    final_val_time = 1.2 * (
-                        band_val_time * len(val_ds) / len(val_sub)
-                        + (time.time() - t_val - band_val_time)
-                    )
-                print(
-                    f"  val: loss {v['loss']:.4f} w1 {v['w1']:.4f} eV/state "
-                    f"w1(E_F+-1eV) {v['w1_fermi']:.4f} "
-                    f"band mae {v['band_mae']:.4f} rmse {v['band_rmse']:.4f} eV "
-                    f"(offset counted {v['counted']:.0%})"
-                    + (f" epc {v['epc_loss']:.4f}" if epc_on else ""),
-                    flush=True,
-                )
-                log.writerow(
+            if validating:
+                v = validate(finished)
+                run_log.row(
                     [
-                        step0 + step,
-                        f"{epoch0 + step / len(train_dl):.3f}",
-                        f"{time0 + time.time() - t0:.0f}",
-                        f"{sched.get_last_lr()[0]:.3e}",
-                        f"{run_loss / run_n:.5f}",
-                        f"{run_w1 / run_n:.5f}",
+                        prev["step"] + step,
+                        f"{prev['epoch'] + step / len(train_dl):.3f}",
+                        f"{prev['time'] + progress.elapsed():.0f}",
+                        f"{lr:.3e}",
+                        f"{running.loss / running.n:.5f}",
+                        f"{running.w1 / running.n:.5f}",
                         f"{v['loss']:.5f}",
                         f"{v['w1']:.5f}",
                         f"{v['w1_fermi']:.5f}",
-                        f"{csv_structs / max(csv_time, 1e-9):.1f}",
+                        f"{throughput.end_row():.1f}",
                         f"{v['band_mae']:.5f}",
                         f"{v['band_rmse']:.5f}",
                         f"{v['epc_loss']:.5f}",
                     ]
                 )
-                log_file.flush()
-                run_loss = run_w1 = run_shifted = run_epc = 0.0
-                run_n = csv_structs = run_epc_n = 0
-                csv_time = 0.0
-                win_t0 = time.time()  # don't count the validation pass
+                running = Running()
                 save("last.pt", {"val": v})
-                total_val = v["loss"] + (a.epc_weight * v["epc_loss"] if epc_on else 0.0)
+                total_val = v["loss"] + (a.epc_weight * v["epc_loss"] if epc else 0.0)
                 if total_val < best:
                     best = total_val
                     save("best.pt", {"val": v})
             if finished:
                 break
-    batch_log.close()
+    run_log.close()
     print(f"Done: best val loss {best:.4f}; checkpoints in {a.out}")
 
 
