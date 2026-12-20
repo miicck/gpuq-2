@@ -75,3 +75,15 @@ def test_mg2rhh6_semicore_is_eleven_bands():
     table = ElementBasis("auto").valence_table(100)
     n_tb = int(table[[Z["Mg"]] * 2 + [Z["Rh"]] + [Z["H"]] * 6].sum())
     assert n_tb == 19 and (41 - n_tb) // 2 == 11
+
+
+def test_element_basis_lists_unsupported_elements():
+    from ase.data import atomic_numbers as Z
+    from gpuq.orbitals import ElementBasis
+
+    # auto: the f-block bar La, Ac and Th (no f electrons in their valence)
+    want = {*range(Z["Ce"], Z["Lu"] + 1), *range(Z["Pa"], 101)}
+    assert ElementBasis("auto").unsupported(100) == want
+    # transition metals without a d shell cannot be described either
+    assert Z["Fe"] in ElementBasis("sp").unsupported(100)
+    assert Z["Fe"] not in ElementBasis("auto").unsupported(100)

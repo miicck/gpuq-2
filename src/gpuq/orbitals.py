@@ -291,6 +291,11 @@ class ElementBasis:
         out = [valence_electrons(z, self.shells_for(z)) for z in range(max_z + 1)]
         return torch.tensor([-1 if n is None else n for n in out], dtype=torch.int64)
 
+    def unsupported(self, max_z: int) -> frozenset[int]:
+        """Elements 1..max_z this basis cannot describe (unknown valence electron count)."""
+        table = self.valence_table(max_z)
+        return frozenset(z for z in range(1, max_z + 1) if table[z] < 0)
+
     def orbital_mask(self, max_z: int) -> torch.Tensor:
         """(max_z + 1, n_orb of padded) bool: which padded orbitals each element has."""
         padded = self.padded
