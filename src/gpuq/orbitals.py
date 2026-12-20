@@ -140,6 +140,28 @@ class Basis:
         assert p == self.n_bond_params
         return torch.tensor(pos, dtype=torch.long), torch.tensor(idx, dtype=torch.long)
 
+    def orbital_rotations(self, R: torch.Tensor) -> torch.Tensor:
+        """
+        Block-diagonal real-orbital rotation matrices D(R) (E, n_orb, n_orb), such that the
+        lab-frame orbitals are phi_lab = D(R) phi_rotated.
+        """
+        E, no = R.shape[0], self.n_orb
+        Dd = None
+        if 2 in self.ls:
+            T = D_TENSORS.to(R)
+            # (R^T T_mu R)_ij, then project onto T_a
+            M = torch.einsum("eki,mkl,elj->emij", R, T, R)
+            Dd = torch.einsum("emij,aij->ema", M, T)
+        # assembled out of place (rows of blocks), so it can be vmapped
+        rows = []
+        for off, l in zip(self.shell_offsets, self.ls):
+            block = {0: R.new_ones(E, 1, 1), 1: R, 2: Dd}[l]
+            n = block.shape[-1]
+            rows.append(
+                torch.cat([R.new_zeros(E, n, off), block, R.new_zeros(E, n, no - off - n)], dim=-1)
+            )
+        return torch.cat(rows, dim=1)
+
 
 def bond_rotations(d_hat: torch.Tensor) -> torch.Tensor:
     """Proper rotations R (E, 3, 3) with R @ e_z = d_hat, for unit vectors d_hat (E, 3)."""
@@ -150,29 +172,6 @@ def bond_rotations(d_hat: torch.Tensor) -> torch.Tensor:
     x = x / x.norm(dim=-1, keepdim=True)
     y = torch.linalg.cross(d_hat, x)
     return torch.stack([x, y, d_hat], dim=-1)
-
-
-def orbital_rotations(R: torch.Tensor, basis: Basis) -> torch.Tensor:
-    """
-    Block-diagonal real-orbital rotation matrices D(R) (E, n_orb, n_orb), such that the
-    lab-frame orbitals are phi_lab = D(R) phi_rotated.
-    """
-    E, no = R.shape[0], basis.n_orb
-    Dd = None
-    if 2 in basis.ls:
-        T = D_TENSORS.to(R)
-        # (R^T T_mu R)_ij, then project onto T_a
-        M = torch.einsum("eki,mkl,elj->emij", R, T, R)
-        Dd = torch.einsum("emij,aij->ema", M, T)
-    # assembled out of place (rows of blocks), so it can be vmapped
-    rows = []
-    for off, l in zip(basis.shell_offsets, basis.ls):
-        block = {0: R.new_ones(E, 1, 1), 1: R, 2: Dd}[l]
-        n = block.shape[-1]
-        rows.append(
-            torch.cat([R.new_zeros(E, n, off), block, R.new_zeros(E, n, no - off - n)], dim=-1)
-        )
-    return torch.cat(rows, dim=1)
 
 
 # Valence shells used by the "auto" per-element basis. Anything not listed gets spd: transition
@@ -188,53 +187,6 @@ AUTO_SHELLS = {
     **{sym: "sp" for sym in ["Tl", "Pb", "Bi", "Po", "At", "Rn"]},
 }
 AUTO_DEFAULT = "spd"
-
-
-def valence_electrons(z: int, shells: str) -> int | None:
-    """
-    Electrons that an element's TB shells describe: the outer s (and p) electrons, plus d
-    electrons where the basis has a d shell for them (transition metals; the full d10 of p-block
-    elements from Ga on, if the basis gives them a d shell). None where the count is ambiguous
-    for this basis: lanthanides/actinides other than La, Ac, Th (their f electrons), Lu (a full
-    4f shell inside the valence window), transition metals without a d shell, and counts the
-    shells could not hold.
-    """
-    has_d = "d" in shells
-    # (first Z, last Z, electrons = Z - core) for each block of the periodic table
-    blocks = [
-        (1, 2, 0),
-        (3, 10, 2),
-        (11, 18, 10),
-        (19, 20, 18),
-        (21, 30, 18),
-        (31, 36, 28),
-        (37, 38, 36),
-        (39, 48, 36),
-        (49, 54, 46),
-        (55, 56, 54),
-        (57, 57, 54),
-        (72, 80, 68),
-        (81, 86, 78),
-        (87, 88, 86),
-        (89, 90, 86),
-    ]
-    for lo, hi, core in blocks:
-        if lo <= z <= hi:
-            n = z - core
-            break
-    else:
-        return None
-    transition = 21 <= z <= 29 or 39 <= z <= 47 or 72 <= z <= 79
-    group12 = z in (30, 48, 80)
-    post_transition = 31 <= z <= 36 or 49 <= z <= 54 or 81 <= z <= 86
-    if transition and not has_d:
-        return None
-    if group12 and not has_d:
-        n -= 10  # d10 left in the core
-    if post_transition and has_d:
-        n += 10  # the full d10 shell under the p-block valence
-    n_orb = sum(2 * SHELL_L[c] + 1 for c in shells)
-    return n if n <= 2 * n_orb else None
 
 
 def _sorted_shells(shells: str) -> str:
@@ -286,10 +238,61 @@ class ElementBasis:
         counts = {c: max(s.count(c) for s in [default, *table.values()]) for c in "spd"}
         return Basis("".join(c * counts[c] for c in "spd"))
 
+    def valence_electrons(self, z: int) -> int | None:
+        """
+        Electrons that element z's shells in this basis describe: the outer s (and p) electrons,
+        plus d electrons where it has a d shell for them (transition metals; the full d10 of
+        p-block elements from Ga on, if they get a d shell). None where the count is ambiguous:
+        lanthanides/actinides other than La, Ac, Th (their f electrons), Lu (a full 4f shell
+        inside the valence window), transition metals without a d shell, and counts the shells
+        could not hold.
+        """
+        shells = self.shells_for(z)
+        has_d = "d" in shells
+        # (first Z, last Z, electrons = Z - core) for each block of the periodic table
+        blocks = [
+            (1, 2, 0),
+            (3, 10, 2),
+            (11, 18, 10),
+            (19, 20, 18),
+            (21, 30, 18),
+            (31, 36, 28),
+            (37, 38, 36),
+            (39, 48, 36),
+            (49, 54, 46),
+            (55, 56, 54),
+            (57, 57, 54),
+            (72, 80, 68),
+            (81, 86, 78),
+            (87, 88, 86),
+            (89, 90, 86),
+        ]
+        for lo, hi, core in blocks:
+            if lo <= z <= hi:
+                n = z - core
+                break
+        else:
+            return None
+        transition = 21 <= z <= 29 or 39 <= z <= 47 or 72 <= z <= 79
+        group12 = z in (30, 48, 80)
+        post_transition = 31 <= z <= 36 or 49 <= z <= 54 or 81 <= z <= 86
+        if transition and not has_d:
+            return None
+        if group12 and not has_d:
+            n -= 10  # d10 left in the core
+        if post_transition and has_d:
+            n += 10  # the full d10 shell under the p-block valence
+        return n if n <= 2 * Basis(shells).n_orb else None
+
     def valence_table(self, max_z: int) -> torch.Tensor:
-        """(max_z + 1,) int64: valence_electrons of each element in this basis, -1 if unknown."""
-        out = [valence_electrons(z, self.shells_for(z)) for z in range(max_z + 1)]
+        """(max_z + 1,) int64: valence_electrons of each element, -1 if unknown."""
+        out = [self.valence_electrons(z) for z in range(max_z + 1)]
         return torch.tensor([-1 if n is None else n for n in out], dtype=torch.int64)
+
+    def unsupported(self, max_z: int) -> frozenset[int]:
+        """Elements 1..max_z this basis cannot describe (unknown valence electron count)."""
+        table = self.valence_table(max_z)
+        return frozenset(z for z in range(1, max_z + 1) if table[z] < 0)
 
     def orbital_mask(self, max_z: int) -> torch.Tensor:
         """(max_z + 1, n_orb of padded) bool: which padded orbitals each element has."""

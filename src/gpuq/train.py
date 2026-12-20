@@ -12,9 +12,10 @@ from datetime import datetime, timedelta
 import numpy as np
 import torch
 
-from gpuq.data import F_BLOCK, BandDataset, make_loader, to_device
+from gpuq.data import BandDataset, make_loader, to_device
 from gpuq.loss import BandMatchedLoss, band_matched_error
 from gpuq.model import ModelConfig, TightBindingModel
+from gpuq.orbitals import MAX_Z
 
 BATCH_LOG = "batches.csv"
 BATCH_LOG_COLUMNS = (
@@ -226,11 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=128,
         help="k-points per structure: larger meshes are randomly subsampled (fixed for val)",
-    )
-    g.add_argument(
-        "--exclude-f-block",
-        action="store_true",
-        help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
     )
     g.add_argument(
         "--workers", type=int, default=8, help="data-loading worker processes (0: load in-process)"
@@ -648,7 +644,8 @@ def main():
     cfg = model.cfg
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters, {cfg}")
 
-    exclude = F_BLOCK if args.exclude_f_block else None
+    # Structures with an element the basis cannot describe (e.g. Ce-Lu: f electrons) are skipped
+    exclude = model.element_basis.unsupported(MAX_Z)
     data_args = dict(exclude_z=exclude, max_k=args.max_k)
     train_ds = BandDataset(args.data, "train", limit=args.limit, **data_args)
     val_ds = BandDataset(args.data, "val", resample_k=False, **data_args)

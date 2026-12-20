@@ -394,7 +394,7 @@ def main():
     import torch
     from tqdm import tqdm
 
-    from gpuq.data import F_BLOCK
+    from gpuq.orbitals import MAX_Z
     from gpuq.train import load_checkpoint, setup_device
 
     p = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
@@ -438,11 +438,10 @@ def main():
         )
 
     device = setup_device()
-    model, ck = load_checkpoint(a.checkpoint, device)
+    model, _ = load_checkpoint(a.checkpoint, device)
     model.eval()
     if not a.float32:
         model = model.double()
-    args = ck["args"]
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "epc")
     os.makedirs(out, exist_ok=True)
 
@@ -451,7 +450,7 @@ def main():
         a.split,
         a.limit,
         a.max_atoms,
-        F_BLOCK if args.get("exclude_f_block") else None,
+        model.element_basis.unsupported(MAX_Z),
         a.seed,
     )
     print(f"{len(recs)} calculations")

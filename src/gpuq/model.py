@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from gpuq.data import NeighborConfig
-from gpuq.orbitals import MAX_Z, ElementBasis, bond_rotations, orbital_rotations
+from gpuq.orbitals import MAX_Z, ElementBasis, bond_rotations
 
 PAD_ENERGY = 100.0  # eV, diagonal of padding states (well outside any fitting window)
 
@@ -202,7 +202,7 @@ class TightBindingModel(nn.Module):
         c = batch["edge_canonical"]
         i, j = batch["edge_i"][c], batch["edge_j"][c]
         pair_in = (torch.cat([h[i], h[j], rbf[c]], -1), torch.cat([h[j], h[i], rbf[c]], -1))
-        D = orbital_rotations(bond_rotations(vec[c] / d[c].unsqueeze(-1)), self.basis)
+        D = self.basis.orbital_rotations(bond_rotations(vec[c] / d[c].unsqueeze(-1)))
         out = {"onsite": onsite, "edge_mask": c}
         out["blocks"] = self._bond_blocks(self.bond_head, pair_in, fc[c], D)
         if self.overlap_head is not None:

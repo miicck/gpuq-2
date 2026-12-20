@@ -35,7 +35,6 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
     "extra",
     [
         [],
-        ["--exclude-f-block"],
         ["--overlap", "True"],
         ["--until", "+4s"],
         ["--band-taper", "0"],
