@@ -121,11 +121,17 @@ def setup_device() -> torch.device:
 # Config fields added after checkpoints already existed, with the values that reproduce how
 # those older models were built (their current defaults may differ).
 LEGACY_CONFIG = {"global_shift": False, "overlap": False}
+# Config fields since removed, with the one value they ever had
+REMOVED_CONFIG = {"max_z": 100}
 
 
 def load_checkpoint(path: str, device="cpu") -> tuple[TightBindingModel, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
-    cfg = ModelConfig(**{**LEGACY_CONFIG, **ck["model_config"]})
+    fields = {**LEGACY_CONFIG, **ck["model_config"]}
+    for f, v in REMOVED_CONFIG.items():
+        if fields.pop(f, v) != v:
+            raise ValueError(f"{path}: {f}={ck['model_config'][f]} is no longer supported")
+    cfg = ModelConfig(**fields)
     model = TightBindingModel(cfg).to(device)
     model.load_state_dict(ck["model"])
     return model, ck
@@ -191,7 +197,6 @@ MODEL_HELP = {
     "hidden": "width of the atom features",
     "n_rbf": "radial basis functions per bond",
     "n_layers": "message-passing layers",
-    "max_z": "largest atomic number embedded",
     "avg_neighbors": "typical directed bonds per atom (message normalisation)",
     "global_shift": "predict a rigid energy shift per structure from mean-pooled atom features "
     "(helps place E_F, which local on-site energies struggle to)",

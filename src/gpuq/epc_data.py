@@ -14,7 +14,7 @@ import torch
 from gpuq.data import _Ragged
 from gpuq.epc import RY_EV, lambda_item, supercell_size
 from gpuq.epc_compare import degenerate_groups, load_records, stored_smearing
-from gpuq.orbitals import ElementBasis
+from gpuq.orbitals import MAX_Z, ElementBasis
 
 
 def prepare_epc(out_path: str, bands_path: str, max_atoms: int = 16) -> None:
@@ -96,7 +96,7 @@ class EpcDataset(torch.utils.data.Dataset):
         if "k_grid" not in df.columns:
             raise ValueError(f"{path} has no DFT k grids: rerun gpuq-prepare-epc")
         self.k_grids = df["k_grid"].to_list()
-        valence = basis.valence_table(100).numpy()
+        valence = basis.valence_table(MAX_Z).numpy()
         q_weights = df["q_weights"].to_list() if "q_weights" in df.columns else [None] * len(df)
         self.items = []  # (calculation, q index, smearing index, sigma, n_electrons, usable)
         self.weights = []  # Brillouin-zone weight of each item's q

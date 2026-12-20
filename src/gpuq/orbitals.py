@@ -242,6 +242,9 @@ def _sorted_shells(shells: str) -> str:
     return "".join(sorted(shells, key=lambda c: SHELL_L[c]))
 
 
+MAX_Z = 100  # largest atomic number the model embeds
+
+
 @dataclass(frozen=True)
 class ElementBasis:
     """
