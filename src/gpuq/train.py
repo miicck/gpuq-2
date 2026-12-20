@@ -179,11 +179,42 @@ def evaluate_epc(model, ds, loss_args: dict) -> float:
     return float(np.mean(losses)) if losses else float("nan")
 
 
+# Help for the model options, which come from ModelConfig's fields
+MODEL_HELP = {
+    "basis": 'orbital shells per element: "auto", one shell string for all (e.g. "spd"), '
+    'either followed by per-element overrides such as "auto,Li:spd,Cs:sp"',
+    "n_neighbors": "bonds: each atom bonds at least to its this-many nearest neighbours "
+    "(for message passing and hopping)",
+    "neighbor_margin": "bonds: an atom's bonding radius is this x the distance to its "
+    "n-neighbors-th nearest neighbour (> 1 lets the envelope vanish smoothly)",
+    "max_cutoff": "bonds: largest bonding radius (Angstrom), also the range of the radial basis",
+    "hidden": "width of the atom features",
+    "n_rbf": "radial basis functions per bond",
+    "n_layers": "message-passing layers",
+    "max_z": "largest atomic number embedded",
+    "avg_neighbors": "typical directed bonds per atom (message normalisation)",
+    "global_shift": "predict a rigid energy shift per structure from mean-pooled atom features "
+    "(helps place E_F, which local on-site energies struggle to)",
+    "overlap": "non-orthogonal TB: also predict overlap integrals and solve H c = e S c",
+    "overlap_floor": "smallest allowed eigenvalue of the overlap matrix S",
+}
+
+USAGE = """%(prog)s [--data PARQUET] [--out DIR] [--epochs N | --until WHEN]
+                  [--resume CHECKPOINT | --append] [--epc-weight W] [option ...]"""
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        prog="gpuq-train",
+        usage=USAGE,
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
 
     g = p.add_argument_group("data")
-    g.add_argument("--data", default="data/bands.parquet")
+    g.add_argument(
+        "--data", default="data/bands.parquet", help="band structures, from gpuq-prepare"
+    )
     g.add_argument("--limit", type=int, default=None, help="use only this many train structures")
     g.add_argument(
         "--max-k",
@@ -196,10 +227,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="drop structures containing La-Lu or Ac-Lr (no f orbitals in the basis)",
     )
-    g.add_argument("--workers", type=int, default=8)
+    g.add_argument(
+        "--workers", type=int, default=8, help="data-loading worker processes (0: load in-process)"
+    )
 
     g = p.add_argument_group("output and checkpoints")
-    g.add_argument("--out", default="runs/default")
+    g.add_argument(
+        "--out",
+        default="runs/default",
+        help="run directory: log.csv, batches.csv and the checkpoints best.pt and last.pt",
+    )
     g.add_argument(
         "--resume",
         default=None,
@@ -215,7 +252,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g = p.add_argument_group("optimisation and schedule")
-    g.add_argument("--epochs", type=float, default=50.0)
+    g.add_argument(
+        "--epochs", type=float, default=50.0, help="length of training (fractions allowed)"
+    )
     g.add_argument(
         "--until",
         default=None,
@@ -224,10 +263,15 @@ def build_parser() -> argparse.ArgumentParser:
         "time, and the final full validation is budgeted to finish by the deadline.",
     )
     g.add_argument("--batch-size", type=int, default=32, help="structures per batch")
-    g.add_argument("--lr", type=float, default=5e-4)
-    g.add_argument("--weight-decay", type=float, default=1e-5)
+    g.add_argument(
+        "--lr",
+        type=float,
+        default=5e-4,
+        help="peak AdamW learning rate (warm-up, then a cosine to 0)",
+    )
+    g.add_argument("--weight-decay", type=float, default=1e-5, help="AdamW weight decay")
     g.add_argument("--warmup", type=int, default=1000, help="warm-up steps")
-    g.add_argument("--clip", type=float, default=1.0)
+    g.add_argument("--clip", type=float, default=1.0, help="gradient-norm clipping threshold")
     g.add_argument(
         "--seed", type=int, default=0, help="seed for initialisation and the training batch order"
     )
@@ -242,9 +286,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g = p.add_argument_group("band loss")
-    g.add_argument("--e-lo", type=float, default=-8.0)
-    g.add_argument("--e-hi", type=float, default=4.0)
-    g.add_argument("--fermi-weight", type=float, default=4.0)
+    g.add_argument(
+        "--e-lo", type=float, default=-8.0, help="bottom of the fitted energy window (eV from E_F)"
+    )
+    g.add_argument(
+        "--e-hi",
+        type=float,
+        default=4.0,
+        help="top of the W1 energy grid (eV from E_F); each structure's window ends at its e_max",
+    )
+    g.add_argument(
+        "--fermi-weight",
+        type=float,
+        default=4.0,
+        help="extra weight on states near E_F: 1 + this x a Gaussian of width 1 eV",
+    )
     g.add_argument(
         "--loss",
         choices=["w1", "band"],
@@ -400,7 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("model (ignored with --resume / --append: the checkpoint's is used)")
     for f, v in ModelConfig().to_dict().items():
-        g.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v)
+        g.add_argument(f"--{f.replace('_', '-')}", type=_cli_type(v), default=v, help=MODEL_HELP[f])
     return p
 
 
