@@ -7,8 +7,9 @@ import os
 import numpy as np
 import torch
 
-from gpuq.data import F_BLOCK, BandDataset, collate, make_loader, to_device
+from gpuq.data import BandDataset, collate, make_loader, to_device
 from gpuq.loss import band_matched_error, window_w1
+from gpuq.orbitals import MAX_Z
 from gpuq.train import load_checkpoint, setup_device
 
 
@@ -161,11 +162,11 @@ def main():
     out = a.out or os.path.join(os.path.dirname(a.checkpoint), "eval")
     os.makedirs(out, exist_ok=True)
 
-    # evaluate on the same population the model was trained on
+    # the structures the model's basis can describe, as in training
     ds = BandDataset(
         a.data,
         a.split,
-        exclude_z=F_BLOCK if args.get("exclude_f_block") else None,
+        exclude_z=model.element_basis.unsupported(MAX_Z),
         max_k=args.get("max_k"),  # fixed subset of large k-meshes, as for validation
         resample_k=False,
     )

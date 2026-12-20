@@ -104,6 +104,11 @@ def test_band_dataset_can_exclude_elements(tmp_path):
     assert sorted(BandDataset(str(path)).ids) == ["a", "b", "c", "d"]
     assert sorted(BandDataset(str(path), exclude_z=F_BLOCK).ids) == ["a", "d"]
     assert 57 in F_BLOCK and 71 in F_BLOCK and 89 in F_BLOCK and 56 not in F_BLOCK
+    # what training skips: the elements the basis cannot describe (Lu, U here)
+    from gpuq.orbitals import ElementBasis
+
+    skip = ElementBasis("auto").unsupported(100)
+    assert sorted(BandDataset(str(path), exclude_z=skip).ids) == ["a", "d"]
 
 
 def test_band_dataset_subsamples_large_k_meshes(tmp_path):

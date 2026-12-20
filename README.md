@@ -23,7 +23,7 @@ Run these from the repo root:
 uv run gpuq-prepare                      # writes data/bands.parquet
 
 # 2. Train
-uv run gpuq-train --out runs/my-run --exclude-f-block \
+uv run gpuq-train --out runs/my-run \
     --until 09:00 --lr 3e-4 --warmup 1000 --eval-every 5000 \
     --hidden 256 --n-layers 6 --overlap True
 
@@ -146,7 +146,7 @@ lambdas'; `epc_record` matches them by q.
 
 ```bash
 uv run gpuq-prepare-epc                  # writes data/epc.parquet (DFT phonons and λ_qν)
-uv run gpuq-train --out runs/my-run --exclude-f-block --epc-weight 1
+uv run gpuq-train --out runs/my-run --epc-weight 1
 ```
 
 Every `--epc-every` steps (default 8), one (calculation, q) adds W × its EPC loss to the band
