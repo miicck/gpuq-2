@@ -51,8 +51,6 @@ def write_tiny_dataset(path, n_per_split=4, seed=0):
             "cauchy",
             "--epc-total-weight",
             "1",
-            "--epc-mesh",
-            "spacing",
         ],
     ],
 )
@@ -64,7 +62,7 @@ def test_train_and_evaluate_end_to_end(tmp_path, monkeypatch, extra):
     write_tiny_dataset(data)
     if "--epc-weight" in extra:
         write_epc(tmp_path / "epc.parquet")
-        epc = ["--epc-data", str(tmp_path / "epc.parquet"), "--epc-k-spacing", "1.5"]
+        epc = ["--epc-data", str(tmp_path / "epc.parquet")]
         extra = epc + ["--epc-val", "2", "--epc-max-k", "4"] + extra  # later flags win
     out = tmp_path / "run"
     monkeypatch.setattr(

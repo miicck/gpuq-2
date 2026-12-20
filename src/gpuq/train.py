@@ -359,19 +359,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="double-delta smearing (eV): DFT lambdas at the stored smearing within 5%% of it",
     )
     g.add_argument(
-        "--epc-mesh",
-        choices=["dft", "spacing"],
-        default="dft",
-        help="TB k mesh of the EPC terms: each calculation's DFT grid (the one its lambdas are "
-        "summed over), or one by --epc-k-spacing",
-    )
-    g.add_argument(
-        "--epc-k-spacing",
-        type=float,
-        default=0.2,
-        help="k-mesh spacing (1/Angstrom, 2 pi included) with --epc-mesh spacing",
-    )
-    g.add_argument(
         "--epc-max-sc-atoms",
         type=int,
         default=48,
@@ -468,8 +455,6 @@ class EpcTraining:
             basis=model.element_basis,
             neighbors=model.cfg.neighbors,
             smearing_ev=args.epc_smearing,
-            mesh=args.epc_mesh,
-            k_spacing=args.epc_k_spacing,
             max_sc_atoms=args.epc_max_sc_atoms,
             max_dft_lambda=args.epc_max_dft_lambda,
             exclude_z=exclude_z,

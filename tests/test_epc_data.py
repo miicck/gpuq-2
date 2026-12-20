@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from gpuq.epc import RY_EV, lambda_estimate
-from gpuq.epc_compare import epc_record, k_mesh
+from gpuq.epc_compare import epc_record
 from gpuq.epc_data import EpcDataset, epc_loss, sample_groups, usable_modes
 from tests.test_epc_compare import synthetic_row
 from tests.test_model import make_model
@@ -43,21 +43,22 @@ def model():
 def test_dataset_items(tmp_path, model):
     path = tmp_path / "epc.parquet"
     write_epc(path)
-    kw = dict(basis=model.element_basis, neighbors=model.cfg.neighbors, k_spacing=1.5)
+    kw = dict(basis=model.element_basis, neighbors=model.cfg.neighbors)
     ds = EpcDataset(path, "train", **kw)
     rec = epc_record({**synthetic_row(0)[0], "id": "c0"})
     assert len(ds) == 4  # every q of c0 (supercells of <= 8 atoms)
     item = ds[2]
     assert item["mesh"] == rec["k_grid"] == (2, 2, 3)  # the DFT grid
-    spaced = EpcDataset(path, "train", mesh="spacing", **kw)[2]
-    assert spaced["mesh"] == k_mesh(rec["lattice"], 1.5) != rec["k_grid"]
     write_epc(tmp_path / "no_grids.parquet", k_grids=False)
     with pytest.raises(ValueError, match="no DFT k grids"):
         EpcDataset(tmp_path / "no_grids.parquet", "train", **kw)
-    assert (
-        EpcDataset(tmp_path / "no_grids.parquet", "train", mesh="spacing", **kw)[2]["mesh"]
-        == spaced["mesh"]
-    )
+    # a calculation whose grid wasn't recorded is left out
+    df = pl.read_parquet(path)
+    df.with_columns(
+        k_grid=pl.when(pl.col("id") == "c0").then(None).otherwise(pl.col("k_grid"))
+    ).write_parquet(tmp_path / "one_missing.parquet")
+    assert len(EpcDataset(tmp_path / "one_missing.parquet", "train", **kw)) == 0
+    assert len(EpcDataset(tmp_path / "one_missing.parquet", "val", **kw)) == 4
     s = 3  # 0.02 Ry
     np.testing.assert_allclose(item["sigma"], 0.02 * RY_EV)
     np.testing.assert_allclose(item["q"], rec["q"][2])
