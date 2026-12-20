@@ -78,8 +78,9 @@ Every command takes `--help`.
 
 ## Metric
 
-W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (default
-−8 to +4 eV about the Fermi level), where N(E) counts states below E. It is averaged over
+W1 (eV per state) is the integral of |N_TB(E) − N_DFT(E)| over the energy window (`--e-lo`,
+default −8 eV, to each structure's `e_max`, at most `gpuq-prepare --e-hi`, default +4 eV, about
+the Fermi level), where N(E) counts states below E. It is averaged over
 k-points and normalised by the number of states in the window. It needs no matching of
 predicted bands to DFT bands. Its weakness: a band that sits just inside the window on one side
 and just outside on the other changes the state count for the rest of the window, so a small

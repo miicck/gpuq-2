@@ -35,6 +35,17 @@ def test_missing_band_is_penalised():
     assert window_w1(torch.sort(missing, -1).values, batch)["w1"].min() > 0.1
 
 
+def test_w1_window_reaches_each_structures_e_max():
+    # DFT complete up to 6 eV: a TB band misplaced at 5.5 eV (DFT 4.5) is charged
+    batch = {
+        "eig": torch.tensor([[[-1.0, 4.5]]]),
+        "kw": torch.ones(1, 1),
+        "e_max": torch.tensor([6.0]),
+    }
+    tb = torch.tensor([[[-1.0, 5.5]]])
+    assert abs(window_w1(tb, batch)["w1"].item() - 0.5) < 0.03
+
+
 def test_w1_per_state_is_bounded_by_the_window_even_with_no_dft_states():
     # A wide-gap case: no DFT states in the window at all, TB has spurious bands in it
     batch = {

@@ -33,17 +33,15 @@ def _counts(eps: torch.Tensor, grid: torch.Tensor, e_lo: float) -> torch.Tensor:
 
 
 @torch.no_grad()
-def window_w1(
-    eps_tb: torch.Tensor, batch: dict, e_lo: float = -8.0, e_hi: float = 4.0, de: float = 0.02
-) -> dict:
+def window_w1(eps_tb: torch.Tensor, batch: dict, e_lo: float = -8.0, de: float = 0.02) -> dict:
     """
     Per structure: "w1", the windowed W1 in eV per state (see the module docstring), and
     "w1_fermi", the integral of |N_TB - N_DFT| over E_F +- 1 eV, k-averaged (eV x states;
-    0 = perfect). The window is (e_lo, e_max], on a grid of spacing ~de up to e_hi.
+    0 = perfect). The window is (e_lo, e_max], on a grid of spacing de from e_lo up to the
+    batch's highest e_max.
     """
-    n = int(math.ceil((e_hi - e_lo) / de)) + 1
-    de = (e_hi - e_lo) / (n - 1)
-    grid = torch.linspace(e_lo, e_hi, n, device=eps_tb.device)
+    steps = math.ceil((float(batch["e_max"].max()) - e_lo) / de)
+    grid = torch.linspace(e_lo, e_lo + steps * de, steps + 1, device=eps_tb.device)
     eps = eps_tb.detach()
     dn = (_counts(eps, grid, e_lo) - _counts(batch["eig"], grid, e_lo)).float()  # (S, K, G)
     mask = (grid <= batch["e_max"].unsqueeze(-1)).float()  # (S, G): DFT complete
@@ -265,7 +263,6 @@ class BandMatchedLoss(torch.nn.Module):
     def __init__(
         self,
         e_lo: float = -8.0,
-        e_hi: float = 4.0,
         fermi_weight: float = 4.0,
         fermi_width: float = 1.0,
         huber_delta: float = 1.0,
@@ -273,12 +270,11 @@ class BandMatchedLoss(torch.nn.Module):
         tb_pad: float = 50.0,
     ):
         super().__init__()
-        self.e_hi = e_hi
         self.e_lo, self.huber_delta, self.taper, self.tb_pad = e_lo, huber_delta, taper, tb_pad
         self.fermi_weight, self.fermi_width = fermi_weight, fermi_width
 
     def forward(self, eps_tb: torch.Tensor, batch: dict) -> dict:
-        w1 = window_w1(eps_tb, batch, self.e_lo, self.e_hi)
+        w1 = window_w1(eps_tb, batch, self.e_lo)
         m = match_bands(
             eps_tb,
             batch,

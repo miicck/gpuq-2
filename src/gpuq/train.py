@@ -290,12 +290,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--e-lo", type=float, default=-8.0, help="bottom of the fitted energy window (eV from E_F)"
     )
     g.add_argument(
-        "--e-hi",
-        type=float,
-        default=4.0,
-        help="top of the W1 energy grid (eV from E_F); each structure's window ends at its e_max",
-    )
-    g.add_argument(
         "--fermi-weight",
         type=float,
         default=4.0,
@@ -457,7 +451,6 @@ def build_parser() -> argparse.ArgumentParser:
 def make_loss_fn(args, device) -> BandMatchedLoss:
     return BandMatchedLoss(
         args.e_lo,
-        args.e_hi,
         fermi_weight=args.fermi_weight,
         huber_delta=args.huber_delta,
         taper=args.band_taper,
